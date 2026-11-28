@@ -122,10 +122,20 @@ Call `SkipiCoreDesktopInitializeAssets` with a directory containing the core
 assets before creating a session. Strings returned by the API must be released
 with `SkipiCoreDesktopFreeString`.
 
-GitHub Actions builds and tests the native library on every pull request and
-push to `main`. When tagging a release (`v*`), the desktop binaries and packages
-(`skipicore.dll`, `libskipicore.so`, `skipicore-windows-amd64.zip`,
-`skipicore-linux-amd64.tar.gz`) are automatically published to the GitHub Release.
+GitHub Actions builds and tests every platform on each pull request and push to `main`
+(`build-aar.yml`, `build-desktop.yml`); those workflows never publish.
+
+### Release
+
+Commit the new version to `VERSION` (for example `v1.5.0`) on `main`, or run `release.yml` by hand. It builds
+the AAR, Windows, Linux and both macOS architectures, and only when every one of them succeeded creates the tag at
+that commit and the release with all files at once (assembled as a draft, published last). If any platform fails,
+no tag and no release appear; what was built stays as artifacts of that run. Do not push `v*` tags by hand.
+A version that is already tagged is not built again.
+
+Release files: `skipicore.aar`; `skipicore.dll`, `libcronet.dll`, `skipicore-windows-amd64.zip`;
+`libskipicore.so`, `libcronet.so`, `skipicore-linux-amd64.tar.gz`; `libskipicore-macos-<arch>.dylib`,
+`libcronet-macos-<arch>.dylib`, `skipicore-macos-<arch>.zip` (arm64, amd64); `sha256sums-desktop.txt`.
 
 ---
 

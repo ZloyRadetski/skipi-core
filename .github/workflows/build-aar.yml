@@ -1,18 +1,22 @@
-name: Build and Release SKIPI Core AAR
+name: Build SKIPI Core AAR
 
+# Builds and tests; never publishes. A release is made only by release.yml, which calls this
+# workflow and publishes after every platform has built.
 on:
   push:
     branches:
       - main
-    tags:
-      - 'v*'
+    # A version bump alone is a release request; release.yml builds that one.
+    paths-ignore:
+      - VERSION
   pull_request:
     branches:
       - main
   workflow_dispatch:
+  workflow_call:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
@@ -54,7 +58,9 @@ jobs:
       - name: Run tests
         # On the patched xray-core (patches/xray-geodata), like the release build below.
         run: |
-          export GOFLAGS="-modfile=$(go run ./tools/xrayoverlay)"
+          # Not inside export: export would hide a failed overlay and the build would go on unpatched.
+          modfile="$(go run ./tools/xrayoverlay)"
+          export GOFLAGS="-modfile=$modfile"
           go test -race -v ./...
 
       - name: Build SKIPI Core AAR
@@ -70,21 +76,3 @@ jobs:
         with:
           name: skipicore-aar
           path: skipicore.aar
-
-      - name: Release SKIPI Core AAR
-        if: startsWith(github.ref, 'refs/tags/v')
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          TAG: ${{ github.ref_name }}
-        run: |
-          # The desktop workflow creates the same release at the same moment, so creation must
-          # tolerate "already exists", and an upload must survive a dropped connection.
-          if ! gh release view "$TAG" >/dev/null 2>&1; then
-            gh release create "$TAG" --verify-tag --title "$TAG" --generate-notes || { sleep 20; gh release view "$TAG" >/dev/null; }
-          fi
-          for attempt in 1 2 3 4 5; do
-            if gh release upload "$TAG" skipicore.aar --clobber; then break; fi
-            if [ "$attempt" = 5 ]; then echo "::error::Upload of skipicore.aar failed"; exit 1; fi
-            echo "Upload failed (attempt $attempt), retrying"; sleep $((attempt * 10))
-          done

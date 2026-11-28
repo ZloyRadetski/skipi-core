@@ -1,0 +1,129 @@
+name: Release SKIPI Core
+
+# The only workflow that publishes. It builds every platform (Android AAR, Windows, Linux, macOS arm64
+# and Intel) through the build workflows, and only when all of them have succeeded creates the tag and
+# the release with every file at once. If any platform fails, no tag and no release appear: the files
+# that were built stay as workflow artifacts of the run only.
+#
+# A release is requested by committing a new version to VERSION (for example v1.5.0) on main, or by
+# running this workflow by hand. A version that is already tagged is not built again.
+on:
+  push:
+    branches: [main]
+    paths:
+      - VERSION
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  version:
+    name: Read the version to release
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      release: ${{ steps.version.outputs.release }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Read VERSION and check that it is not released yet
+        id: version
+        env:
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          set -euo pipefail
+          tag="$(tr -d '[:space:]' < VERSION)"
+          if ! [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::VERSION must hold a version like v1.5.0, got '$tag'."
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if git ls-remote --exit-code --tags "$REPO_URL" "refs/tags/$tag" >/dev/null; then
+            echo "::notice::$tag is already released; nothing to do."
+            echo "release=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::Building every platform for $tag; it is published only if all of them succeed."
+            echo "release=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  aar:
+    name: Android
+    needs: version
+    if: needs.version.outputs.release == 'true'
+    uses: ./.github/workflows/build-aar.yml
+
+  desktop:
+    name: Desktop
+    needs: version
+    if: needs.version.outputs.release == 'true'
+    uses: ./.github/workflows/build-desktop.yml
+
+  publish:
+    name: Tag and publish ${{ needs.version.outputs.tag }}
+    # Runs only when every platform above succeeded (a failed or skipped need skips this job).
+    needs: [version, aar, desktop]
+    if: needs.version.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ needs.version.outputs.tag }}
+    steps:
+      - name: Download every platform
+        uses: actions/download-artifact@v4
+        with:
+          path: built
+
+      - name: Package release assets
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          cp built/skipicore-aar/skipicore.aar release-assets/
+
+          win=built/skipicore-desktop-windows-amd64
+          linux=built/skipicore-desktop-linux-amd64
+          cp "$win/skipicore.dll" "$win/libcronet.dll" release-assets/
+          (cd "$win" && zip -9 -r "$GITHUB_WORKSPACE/release-assets/skipicore-windows-amd64.zip" .)
+          cp "$linux/libskipicore.so" "$linux/libcronet.so" release-assets/
+          (cd "$linux" && tar -czf "$GITHUB_WORKSPACE/release-assets/skipicore-linux-amd64.tar.gz" .)
+
+          # macOS: the bare libraries per architecture, and an archive with both under the names they load by.
+          for arch in arm64 amd64; do
+            mac="built/skipicore-desktop-macos-$arch"
+            cp "$mac/libskipicore-macos-$arch.dylib" "$mac/libcronet-macos-$arch.dylib" release-assets/
+            pkg="$(mktemp -d)"
+            cp "$mac/libskipicore-macos-$arch.dylib" "$pkg/libskipicore.dylib"
+            cp "$mac/libcronet-macos-$arch.dylib" "$pkg/libcronet.dylib"
+            cp "$mac/skipicore_desktop.h" "$pkg/"
+            (cd "$pkg" && zip -9 -r "$GITHUB_WORKSPACE/release-assets/skipicore-macos-$arch.zip" .)
+          done
+
+          (cd release-assets && sha256sum -- *.dll *.so *.dylib *.zip *.tar.gz > sha256sums-desktop.txt)
+          ls -l release-assets
+
+      - name: Publish the release
+        run: |
+          set -euo pipefail
+          # The release is assembled as a draft, which creates no tag and is visible to nobody, and is
+          # published only once every file is on it. A draft left by an earlier failed run is replaced.
+          if gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null | grep -qx true; then
+            gh release delete "$TAG" --yes
+          fi
+          gh release create "$TAG" --draft --target "$GITHUB_SHA" --title "$TAG" --generate-notes
+          for file in release-assets/*; do
+            for attempt in 1 2 3 4 5; do
+              if gh release upload "$TAG" "$file" --clobber; then break; fi
+              if [ "$attempt" = 5 ]; then echo "::error::Upload of $file failed; the release stays an unpublished draft."; exit 1; fi
+              echo "Upload of $file failed (attempt $attempt), retrying"; sleep $((attempt * 10))
+            done
+          done
+          # Publishing creates the tag at the built commit.
+          gh release edit "$TAG" --draft=false --latest

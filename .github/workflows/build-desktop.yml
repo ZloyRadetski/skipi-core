@@ -1,18 +1,17 @@
 name: Build SKIPI Core Desktop
 
+# Builds and tests; never publishes. A release is made only by release.yml, which calls this
+# workflow and publishes after every platform has built.
 on:
   push:
     branches: [main]
-    tags: ['v*']
+    # A version bump alone is a release request; release.yml builds that one.
+    paths-ignore:
+      - VERSION
   pull_request:
     branches: [main]
   workflow_dispatch:
-    inputs:
-      tag_name:
-        description: 'Tag name to publish release assets to (e.g. v1.0.18). Leave blank to skip release publishing.'
-        required: false
-        default: ''
-        type: string
+  workflow_call:
 
 permissions:
   contents: read
@@ -48,7 +47,8 @@ jobs:
         run: |
           set -euo pipefail
           bash scripts/fetch-cronet.sh windows-amd64 cronet
-          echo "SKIPI_NAIVE_SINGBOX=$(cygpath -m "$(bash scripts/fetch-singbox.sh windows-amd64 "$RUNNER_TEMP/sing-box")")" >> "$GITHUB_ENV"
+          singbox="$(bash scripts/fetch-singbox.sh windows-amd64 "$RUNNER_TEMP/sing-box")"
+          echo "SKIPI_NAIVE_SINGBOX=$(cygpath -m "$singbox")" >> "$GITHUB_ENV"
 
       - name: Test
         shell: msys2 {0}
@@ -58,7 +58,9 @@ jobs:
           export CC=gcc
           export CXX=g++
           # The patched xray-core (patches/): the naive outbound registers through it.
-          export GOFLAGS="-modfile=$(go run ./tools/xrayoverlay)"
+          # Not inside export: export would hide a failed overlay and the build would go on unpatched.
+          modfile="$(go run ./tools/xrayoverlay)"
+          export GOFLAGS="-modfile=$modfile"
           go test -tags with_purego ./...
           # NaiveProxy end to end over HTTP/2 and HTTP/3 against a local sing-box and the shipped libcronet.
           SKIPI_NAIVE_IT=1 SKIPI_CRONET_LIBRARY="$(cygpath -m "$PWD/cronet/libcronet.dll")" go test -tags with_purego -run Integration -count=1 ./internal/naive/
@@ -82,7 +84,9 @@ jobs:
           export CC=gcc
           export CXX=g++
           # Build against the patched xray-core (patches/); fails if a patch no longer applies.
-          export GOFLAGS="-modfile=$(go run ./tools/xrayoverlay)"
+          # Not inside export: export would hide a failed overlay and the build would go on unpatched.
+          modfile="$(go run ./tools/xrayoverlay)"
+          export GOFLAGS="-modfile=$modfile"
           mkdir -p dist
           # with_purego: libcronet is loaded at run time from beside the DLL, which ships with it.
           go build -tags with_purego -buildmode=c-shared -trimpath -ldflags='-s -w -buildid= -checklinkname=0' -o dist/skipicore.dll ./cmd/skipicore-desktop
@@ -120,7 +124,8 @@ jobs:
         run: |
           set -euo pipefail
           bash scripts/fetch-cronet.sh linux-amd64 cronet
-          echo "SKIPI_NAIVE_SINGBOX=$(bash scripts/fetch-singbox.sh linux-amd64 "$RUNNER_TEMP/sing-box")" >> "$GITHUB_ENV"
+          singbox="$(bash scripts/fetch-singbox.sh linux-amd64 "$RUNNER_TEMP/sing-box")"
+          echo "SKIPI_NAIVE_SINGBOX=$singbox" >> "$GITHUB_ENV"
 
       - name: Test and build shared library
         run: |
@@ -129,7 +134,9 @@ jobs:
           export CC=gcc
           export CXX=g++
           # Build against the patched xray-core (patches/); fails if a patch no longer applies.
-          export GOFLAGS="-modfile=$(go run ./tools/xrayoverlay)"
+          # Not inside export: export would hide a failed overlay and the build would go on unpatched.
+          modfile="$(go run ./tools/xrayoverlay)"
+          export GOFLAGS="-modfile=$modfile"
           # skipi_hev links the HEV TUN static libraries built above; without it Linux builds use the stub.
           # with_purego: libcronet is loaded at run time from beside the library, which ships with it.
           tags=skipi_hev,with_purego
@@ -190,15 +197,24 @@ jobs:
       - name: Link libcronet and fetch the test sing-box
         run: |
           set -euo pipefail
-          bash scripts/fetch-cronet.sh darwin-${{ matrix.arch }} cronet
-          echo "SKIPI_NAIVE_SINGBOX=$(bash scripts/fetch-singbox.sh darwin-${{ matrix.arch }} "$RUNNER_TEMP/sing-box")" >> "$GITHUB_ENV"
+          # A failure is repeated as an annotation, which shows without opening the job log.
+          if ! bash scripts/fetch-cronet.sh darwin-${{ matrix.arch }} cronet > fetch-cronet.log 2>&1; then
+            tail -n 40 fetch-cronet.log
+            echo "::error title=fetch-cronet darwin-${{ matrix.arch }}::$(tail -n 15 fetch-cronet.log | cut -c1-240 | tr '\n' '|')"
+            exit 1
+          fi
+          cat fetch-cronet.log
+          singbox="$(bash scripts/fetch-singbox.sh darwin-${{ matrix.arch }} "$RUNNER_TEMP/sing-box")"
+          echo "SKIPI_NAIVE_SINGBOX=$singbox" >> "$GITHUB_ENV"
 
       - name: Vet, test NaiveProxy and build shared library
         run: |
           set -euo pipefail
           export CGO_ENABLED=1
           # Build against the patched xray-core (patches/); fails if a patch no longer applies.
-          export GOFLAGS="-modfile=$(go run ./tools/xrayoverlay)"
+          # Not inside export: export would hide a failed overlay and the build would go on unpatched.
+          modfile="$(go run ./tools/xrayoverlay)"
+          export GOFLAGS="-modfile=$modfile"
           # The full suite runs on Linux and Windows. Here the macOS-only code (hevtun_darwin, netbind) must
           # compile, and the NaiveProxy outbound, whose library lookup and UDP sockets differ per OS, must work.
           go vet -tags with_purego ./...
@@ -236,72 +252,3 @@ jobs:
           name: hev-windows
           path: build/hev/windows/hev-windows-x64.zip
           if-no-files-found: error
-
-  release:
-    name: Release SKIPI Core Desktop
-    needs: [windows-amd64, linux-amd64, macos]
-    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.tag_name != '')
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - name: Download Windows Artifact
-        uses: actions/download-artifact@v4
-        with:
-          name: skipicore-desktop-windows-amd64
-          path: dist-windows
-
-      - name: Download Linux Artifact
-        uses: actions/download-artifact@v4
-        with:
-          name: skipicore-desktop-linux-amd64
-          path: dist-linux
-
-      - name: Download macOS Artifacts
-        uses: actions/download-artifact@v4
-        with:
-          pattern: skipicore-desktop-macos-*
-          path: dist-macos
-          merge-multiple: true
-
-      - name: Package Release Assets
-        run: |
-          mkdir -p release-assets
-          cp dist-macos/libskipicore-macos-*.dylib release-assets/
-          # libcronet (NaiveProxy) on its own as well, for hosts that take the bare libraries; it must be
-          # installed beside the Core library as libcronet.dll, libcronet.so or libcronet.dylib.
-          cp dist-macos/libcronet-macos-*.dylib release-assets/
-          cp dist-windows/libcronet.dll release-assets/
-          cp dist-linux/libcronet.so release-assets/
-          # Per architecture, the two libraries under the names they load by.
-          for arch in arm64 amd64; do
-            pkg="$(mktemp -d)"
-            cp "dist-macos/libskipicore-macos-$arch.dylib" "$pkg/libskipicore.dylib"
-            cp "dist-macos/libcronet-macos-$arch.dylib" "$pkg/libcronet.dylib"
-            cp dist-macos/skipicore_desktop.h "$pkg/"
-            (cd "$pkg" && zip -9 -r "$GITHUB_WORKSPACE/release-assets/skipicore-macos-$arch.zip" .)
-          done
-          find dist-windows -name "skipicore.dll" -exec cp {} release-assets/ \;
-          (cd dist-windows && zip -9 -r ../release-assets/skipicore-windows-amd64.zip .)
-          find dist-linux -name "libskipicore.so" -exec cp {} release-assets/ \;
-          (cd dist-linux && tar -czvf ../release-assets/skipicore-linux-amd64.tar.gz .)
-          (cd release-assets && sha256sum * > sha256sums-desktop.txt)
-
-      - name: Release Desktop Binaries
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          TAG: ${{ inputs.tag_name != '' && inputs.tag_name || github.ref_name }}
-        run: |
-          # The AAR workflow creates the same release at the same moment, so creation must
-          # tolerate "already exists", and an upload must survive a dropped connection.
-          if ! gh release view "$TAG" >/dev/null 2>&1; then
-            gh release create "$TAG" --verify-tag --title "$TAG" --generate-notes || { sleep 20; gh release view "$TAG" >/dev/null; }
-          fi
-          for file in release-assets/*; do
-            for attempt in 1 2 3 4 5; do
-              if gh release upload "$TAG" "$file" --clobber; then break; fi
-              if [ "$attempt" = 5 ]; then echo "::error::Upload of $file failed"; exit 1; fi
-              echo "Upload of $file failed (attempt $attempt), retrying"; sleep $((attempt * 10))
-            done
-          done
