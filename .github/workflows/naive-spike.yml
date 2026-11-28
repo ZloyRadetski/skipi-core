@@ -141,9 +141,13 @@ jobs:
           mkdir -p cronet-lib
           a="cronet-src/lib/${{ matrix.cronetdir }}/libcronet.a"
           echo "libcronet.a sha256=$(shasum -a 256 "$a" | cut -d' ' -f1) size=$(wc -c < "$a" | tr -d ' ')"
+          # Pull in only the objects the exported API needs (force_load drags in unrelated Apple-only code).
+          nm -gU "$a" 2>/dev/null | awk '$2=="T" && ($3 ~ /^_Cronet_/ || $3 ~ /^_bidirectional_stream/) {print $3}' | sort -u > syms.txt
+          echo "exported API symbols: $(wc -l < syms.txt | tr -d ' ')"
+          uflags=(); while read -r sym; do uflags+=("-Wl,-u,$sym"); done < syms.txt
           if ! clang++ -dynamiclib -arch ${{ matrix.arch == 'amd64' && 'x86_64' || 'arm64' }} -mmacosx-version-min=12.0 \
             -o cronet-lib/libcronet.dylib -install_name @rpath/libcronet.dylib \
-            -Wl,-force_load,"$a" -Wl,-exported_symbol,'_Cronet_*' -Wl,-exported_symbol,'_bidirectional_stream*' \
+            "${uflags[@]}" "$a" -Wl,-exported_symbols_list,syms.txt -Wl,-dead_strip \
             -lbsm -lpmenergy -lpmsample -lresolv \
             -framework CoreFoundation -framework CoreGraphics -framework CoreText -framework Foundation -framework Security \
             -framework ApplicationServices -framework AppKit -framework IOKit -framework OpenDirectory -framework CFNetwork \
@@ -162,6 +166,8 @@ jobs:
           echo "CRONET_LIB=$PWD/cronet-lib/libcronet.dylib" >> "$GITHUB_ENV"
 
       - name: Generate certificate and start the naive inbound
+        env:
+          MSYS_NO_PATHCONV: '1'
         run: |
           set -euo pipefail
           bash spike/gen-cert.sh "$RUNNER_TEMP/cert" >/dev/null
