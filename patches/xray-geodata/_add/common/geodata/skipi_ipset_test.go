@@ -30,15 +30,24 @@ func skipiRandPrefix(rnd *rand.Rand) netip.Prefix {
 				b[i] = 0
 			}
 		}
-		return netip.PrefixFrom(netip.AddrFrom16(b), rnd.Intn(129)).Masked()
+		return skipiMaybeMasked(rnd, netip.PrefixFrom(netip.AddrFrom16(b), rnd.Intn(129)))
 	default: // v4
 		var b [4]byte
 		rnd.Read(b[:])
 		if rnd.Intn(2) == 0 {
 			b[0], b[1] = 10, byte(rnd.Intn(3))
 		}
-		return netip.PrefixFrom(netip.AddrFrom4(b), rnd.Intn(33)).Masked()
+		return skipiMaybeMasked(rnd, netip.PrefixFrom(netip.AddrFrom4(b), rnd.Intn(33)))
 	}
+}
+
+// skipiMaybeMasked leaves host bits set in half the prefixes: custom rules such as 10.1.2.3/8 reach the
+// builder unmasked, and the set must cover the whole masked range as netipx does.
+func skipiMaybeMasked(rnd *rand.Rand, p netip.Prefix) netip.Prefix {
+	if rnd.Intn(2) == 0 {
+		return p.Masked()
+	}
+	return p
 }
 
 func skipiProbes(rnd *rand.Rand, prefixes []netip.Prefix) []netip.Addr {

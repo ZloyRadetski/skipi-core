@@ -156,16 +156,17 @@ func (b *skipiSetBuilder) reserve() {
 
 // add records a valid prefix; the caller has checked the address and prefix.IsValid().
 func (b *skipiSetBuilder) add(p netip.Prefix) {
-	addr := p.Addr()
 	if b.counting {
-		if addr.Is4() {
+		if p.Addr().Is4() {
 			b.n4++
 		} else {
 			b.n6++
 		}
 		return
 	}
+	// A rule may carry host bits (10.1.2.3/8): the range starts at the masked address, as netipx's does.
 	p = p.Masked()
+	addr := p.Addr()
 	if addr.Is4() {
 		a4 := addr.As4()
 		from := uint64(a4[0])<<24 | uint64(a4[1])<<16 | uint64(a4[2])<<8 | uint64(a4[3])
