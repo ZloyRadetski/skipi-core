@@ -4,7 +4,9 @@
 package notify
 
 import (
+	"net"
 	"testing"
+	"time"
 
 	"github.com/godbus/dbus/v5"
 )
@@ -43,5 +45,26 @@ func TestEveryCallIsANewNotificationThatSupportingServersStack(t *testing.T) {
 		if hints[key].Value() != "skipi-vpn" {
 			t.Errorf("hint %s = %v", key, hints[key])
 		}
+	}
+}
+
+// A bus that accepts the connection and never answers must not hold Show past its deadline, and
+// the connection must be closed when it gives up.
+func TestShowGivesUpOnABusThatNeverAnswers(t *testing.T) {
+	client, server := net.Pipe()
+	defer server.Close()
+	dial := func(...dbus.ConnOption) (*dbus.Conn, error) { return dbus.NewConn(client) }
+
+	started := time.Now()
+	err := show(dial, 200*time.Millisecond, "SKIPI", "a")
+
+	if err == nil {
+		t.Fatal("show succeeded against a silent bus")
+	}
+	if elapsed := time.Since(started); elapsed > 2*time.Second {
+		t.Errorf("show took %v", elapsed)
+	}
+	if _, werr := client.Write([]byte{0}); werr == nil {
+		t.Error("connection was left open")
 	}
 }

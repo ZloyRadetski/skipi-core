@@ -6,6 +6,7 @@
 package nmtun
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -26,6 +27,11 @@ const (
 	stateDeactivated  = uint32(4)
 	startupTimeout    = 15 * time.Second
 	startupPoll       = 25 * time.Millisecond
+	// A hung NetworkManager must not hold Open or Close forever: the caller keeps its own lock
+	// across both, so one stuck D-Bus call would stall disconnecting.
+	handshakeTimeout = 5 * time.Second
+	activateTimeout  = 15 * time.Second
+	queryTimeout     = 5 * time.Second
 )
 
 // Session is a tun interface NetworkManager created for this process. The fd stays valid until
@@ -60,14 +66,19 @@ func Open(plan Plan) (*Session, error) {
 	if err != nil {
 		return nil, fmt.Errorf("system bus: %w", err)
 	}
+	// Auth and Hello take no context, so a timer closes the connection to fail a read that hangs.
+	timer := time.AfterFunc(handshakeTimeout, func() { _ = conn.Close() })
 	if err := conn.Auth(nil); err != nil {
+		timer.Stop()
 		_ = conn.Close()
 		return nil, fmt.Errorf("system bus authentication: %w", err)
 	}
 	if err := conn.Hello(); err != nil {
+		timer.Stop()
 		_ = conn.Close()
 		return nil, fmt.Errorf("system bus handshake: %w", err)
 	}
+	timer.Stop()
 
 	options := map[string]dbus.Variant{
 		"persist":         dbus.MakeVariant("volatile"),
@@ -75,11 +86,14 @@ func Open(plan Plan) (*Session, error) {
 	}
 	var connectionPath, activePath dbus.ObjectPath
 	var result map[string]dbus.Variant
-	call := conn.Object(nmService, nmPath).Call(
+	ctx, cancel := context.WithTimeout(context.Background(), activateTimeout)
+	call := conn.Object(nmService, nmPath).CallWithContext(ctx,
 		nmService+".AddAndActivateConnection2", 0,
 		settings, dbus.ObjectPath("/"), dbus.ObjectPath("/"), options,
 	)
-	if err := call.Store(&connectionPath, &activePath, &result); err != nil {
+	err = call.Store(&connectionPath, &activePath, &result)
+	cancel()
+	if err != nil {
 		_ = conn.Close()
 		return nil, fmt.Errorf("NetworkManager refused the TUN connection: %w", err)
 	}
@@ -132,7 +146,11 @@ func (s *Session) attach(name string, deadline time.Time) error {
 func (s *Session) waitActivated(deadline time.Time) error {
 	object := s.conn.Object(nmService, s.active)
 	for time.Now().Before(deadline) {
-		property, err := object.GetProperty(activeConnection + ".State")
+		ctx, cancel := context.WithTimeout(context.Background(), queryTimeout)
+		var property dbus.Variant
+		err := object.CallWithContext(ctx, "org.freedesktop.DBus.Properties.Get", 0,
+			activeConnection, "State").Store(&property)
+		cancel()
 		if err != nil {
 			return fmt.Errorf("connection state: %w", err)
 		}
@@ -159,7 +177,11 @@ func (s *Session) Close() error {
 		s.fd = -1
 	}
 	if s.conn != nil {
-		_ = s.conn.Object(nmService, nmPath).Call(nmService+".DeactivateConnection", 0, s.active).Err
+		// Best effort and bounded: closing the private connection below ends the session and makes
+		// NetworkManager remove the interface even if this call never gets an answer.
+		ctx, cancel := context.WithTimeout(context.Background(), queryTimeout)
+		_ = s.conn.Object(nmService, nmPath).CallWithContext(ctx, nmService+".DeactivateConnection", 0, s.active).Err
+		cancel()
 		if err := s.conn.Close(); first == nil {
 			first = err
 		}
