@@ -5,7 +5,9 @@ package hevtun
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"os"
 	"regexp"
@@ -178,11 +180,14 @@ func TestStartAsksForRightsRunsTheSupervisorAndWaitsUntilReady(t *testing.T) {
 	wantIn(t, script, "route -n add -net '0.0.0.0/1'")
 	wantIn(t, script, "APP_PID=4242")
 	wantIn(t, script, "STATE='"+stateDir+"'")
-	wantIn(t, script, "STOP='"+runDir+"/tun-stop'")
+	wantIn(t, script, "STOP='"+runDir+"/tun-stop."+token+"'")
 	wantIn(t, script, "TOKEN='"+token+"'")
 	wantIn(t, script, "HEV_SHA='"+hevHash+"'")
 	wantIn(t, script, "HEV_SRC='"+hevPath+"'")
-	wantIn(t, script, base64.StdEncoding.EncodeToString([]byte("tunnel:\n  mtu: 1400\n")))
+	wantIn(t, script, "CFG_SRC='"+runDir+"/tun-cfg."+token+"'")
+	if strings.Contains(script, "mtu: 1400") || strings.Contains(h.launches[0][2], "mtu: 1400") {
+		t.Fatal("the config must not travel in the osascript command line")
+	}
 	wantIn(t, script, "IFACE='utun9'")
 	wantIn(t, script, "'172.19.0.1' '172.19.0.1' mtu 1400 up")
 	if !h.tun.running() {
@@ -190,20 +195,79 @@ func TestStartAsksForRightsRunsTheSupervisorAndWaitsUntilReady(t *testing.T) {
 	}
 }
 
-// C2/C3/C7: the config is no longer written where the user can swap or read it later.
-func TestNoConfigIsWrittenIntoTheUsersDirectory(t *testing.T) {
+// The config reaches root as a 0600 file of this session in the user's private directory, with a
+// hash in the script that its random line keeps from being a way to guess the password. Nothing
+// else of it, and nothing left by older versions, stays there.
+func TestConfigGoesToRootThroughAPrivateSessionFile(t *testing.T) {
 	h := newHarness()
 	h.fs.put(runDir+"/tun-hev.yaml", "password: left by an older version")
 	if err := h.start(t); err != nil {
 		t.Fatal(err)
 	}
-	for path := range h.fs.files {
-		if strings.HasPrefix(path, runDir) {
-			t.Errorf("%s is in the user's directory", path)
-		}
+	cfg := runDir + "/tun-cfg." + token
+	got := h.fs.files[cfg]
+	if !strings.HasPrefix(got, "tunnel:\n  mtu: 1400\n") || h.fs.modes[cfg] != 0o600 {
+		t.Fatalf("config file = %q, mode %o", got, h.fs.modes[cfg])
+	}
+	sum := sha256.Sum256([]byte(got))
+	wantIn(t, launchedScript(t, h.launches[0]), "CFG_SHA='"+hex.EncodeToString(sum[:])+"'")
+	if h.fs.Exists(runDir + "/tun-hev.yaml") {
+		t.Fatal("the config an older version left must be removed")
 	}
 	if h.fs.dirs[runDir] != 0o700 {
 		t.Fatalf("run directory mode = %o", h.fs.dirs[runDir])
+	}
+}
+
+// A start that never reaches the supervisor leaves no password behind.
+func TestConfigFileIsRemovedWhenThePromptFailsOrIsCancelled(t *testing.T) {
+	h := newHarness()
+	h.launchErr = errors.New("User canceled. (-128)")
+	if err := h.start(t); err == nil {
+		t.Fatal("expected an error")
+	}
+	if h.fs.Exists(runDir + "/tun-cfg." + token) {
+		t.Fatal("the config file must not stay after a failed prompt")
+	}
+}
+
+// A later start must not swallow the stop request meant for the supervisor of an earlier session.
+func TestStopRequestOfAnEarlierSessionSurvivesANewStart(t *testing.T) {
+	h := newHarness()
+	old := runDir + "/tun-stop.ffeeddccbbaa99887766554433221100"
+	h.fs.put(old, "")
+	if err := h.start(t); err != nil {
+		t.Fatal(err)
+	}
+	if !h.fs.Exists(old) {
+		t.Fatal("the earlier session's stop request was deleted")
+	}
+	if h.tun.running() == false {
+		t.Fatal("the earlier session's stop request must not stop this session")
+	}
+}
+
+// A supervisor that is still alive owns the state directory; a second one would rebuild it under
+// the first and leave its hev holding the utun.
+func TestStartIsRefusedWhileThePreviousSupervisorIsStillAlive(t *testing.T) {
+	h := newHarness()
+	h.fs.put(stateDir+"/tun-ready", "7777 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n")
+	err := h.tun.start("y", macOpts())
+	if err == nil || !strings.Contains(err.Error(), "still shutting down") {
+		t.Fatalf("err = %v", err)
+	}
+	if len(h.launches) != 0 {
+		t.Fatal("the prompt must not be shown")
+	}
+	// Gone, or marked as having left: a new start is fine.
+	h.alive = map[int64]bool{}
+	if err := h.tun.start("y", macOpts()); err != nil {
+		t.Fatal(err)
+	}
+	h.alive = map[int64]bool{7777: true}
+	h.fs.put(stateDir+"/tun-exit", token+"\n")
+	if err := h.tun.start("y", macOpts()); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -295,7 +359,7 @@ func TestSupervisorThatNeverBecomesReadyTimesOutAndAsksForACleanup(t *testing.T)
 	if h.clock.Sub(begin) < 5*time.Second {
 		t.Fatalf("it waited only %v of the 5 s timeout", h.clock.Sub(begin))
 	}
-	if !h.fs.Exists(runDir + "/tun-stop") {
+	if !h.fs.Exists(runDir + "/tun-stop." + token) {
 		t.Fatal("the supervisor must be asked to clean up what it did get done")
 	}
 }
@@ -309,7 +373,7 @@ func TestWaitReadySliceShorterThanTheDeadlineReportsReadyTimeout(t *testing.T) {
 	if err := h.tun.waitReady(300 * time.Millisecond); !errors.Is(err, ErrReadyTimeout) {
 		t.Fatalf("err = %v, want ErrReadyTimeout", err)
 	}
-	if h.fs.Exists(runDir + "/tun-stop") {
+	if h.fs.Exists(runDir + "/tun-stop." + token) {
 		t.Fatal("a slice timeout is not a failure; no stop file yet")
 	}
 	h.fs.put(stateDir+"/tun-ready", "7777 "+token)
@@ -327,7 +391,7 @@ func TestWaitReadyBeforeStartFails(t *testing.T) {
 // supervisorObeysStop: on seeing the stop file the supervisor cleans up and writes its exit marker last.
 func (h *macHarness) supervisorObeysStop() {
 	h.onSleep = func() {
-		if h.fs.Exists(runDir + "/tun-stop") {
+		if h.fs.Exists(runDir + "/tun-stop." + token) {
 			_ = h.fs.Remove(stateDir + "/tun-ready")
 			h.fs.put(stateDir+"/tun-exit", token+"\n")
 		}
@@ -359,11 +423,20 @@ func TestStopOfASupervisorThatIsNotReadyYetStillWaitsForIt(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.supervisorObeysStop()
+	asked := false
+	obey := h.onSleep
+	h.onSleep = func() {
+		asked = asked || h.fs.Exists(runDir+"/tun-stop."+token)
+		obey()
+	}
 	if err := h.tun.stop(); err != nil {
 		t.Fatal(err)
 	}
-	if !h.fs.Exists(runDir + "/tun-stop") {
+	if !asked {
 		t.Fatal("the stop file must be written even before ready")
+	}
+	if h.fs.Exists(runDir + "/tun-stop." + token) {
+		t.Fatal("a stop request of a supervisor that has left is cleaned up")
 	}
 	if !h.fs.Exists(stateDir + "/tun-exit") {
 		t.Fatal("stop must wait for the supervisor to exit")
@@ -401,7 +474,7 @@ func TestStopDuringThePasswordPromptCancelsItAndLeavesAStopRequest(t *testing.T)
 	case <-time.After(5 * time.Second):
 		t.Fatal("start did not return")
 	}
-	if !h.fs.Exists(runDir + "/tun-stop") {
+	if !h.fs.Exists(runDir + "/tun-stop." + token) {
 		t.Fatal("the stop request must stay for a supervisor that still gets started")
 	}
 	if h.tun.running() {
@@ -468,11 +541,11 @@ func TestNotRunningWhileAStopIsPendingOrTheReadyFileIsGarbage(t *testing.T) {
 	if err := h.start(t); err != nil {
 		t.Fatal(err)
 	}
-	h.fs.put(runDir+"/tun-stop", "")
+	h.fs.put(runDir+"/tun-stop."+token, "")
 	if h.tun.running() {
 		t.Fatal("a pending stop file means not running")
 	}
-	_ = h.fs.Remove(runDir + "/tun-stop")
+	_ = h.fs.Remove(runDir + "/tun-stop." + token)
 	h.fs.put(stateDir+"/tun-ready", "not a pid "+token)
 	if h.tun.running() {
 		t.Fatal("an unreadable pid means not running")

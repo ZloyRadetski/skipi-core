@@ -6,6 +6,7 @@ package hevtun
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"os"
@@ -19,7 +20,10 @@ import (
 // The macOS tunnel flow: hash the shipped hev, run the root supervisor through the administrator
 // prompt, then follow it through the markers it writes into its own root-owned state directory
 // (tun-ready, tun-error, tun-exit, each carrying this session's token). Core asks it to stop with
-// tun-stop in the user's run directory, the one file there root looks at. No build tag: the real
+// tun-stop.<token> in the user's run directory, the one file there root looks at (named after the
+// session, so a new start can never swallow the stop request meant for the previous supervisor).
+// The hev config, which holds the SOCKS password, goes to root as a 0600 file there too, tun-cfg.<token>,
+// never through the osascript command line. No build tag: the real
 // file system and launcher are wired in hevtun_darwin.go, tests inject fakes.
 
 const (
@@ -91,7 +95,11 @@ func randomToken() string {
 }
 
 func (m *macTunnel) userFile(dir, name string) string { return path.Join(dir, name) }
-func (m *macTunnel) stateFile(name string) string     { return path.Join(m.env.StateDir, name) }
+
+// stopFile and configFile are named after the session token; see the comment at the top.
+func (m *macTunnel) stopFile(dir, token string) string   { return m.userFile(dir, "tun-stop."+token) }
+func (m *macTunnel) configFile(dir, token string) string { return m.userFile(dir, "tun-cfg."+token) }
+func (m *macTunnel) stateFile(name string) string        { return path.Join(m.env.StateDir, name) }
 
 // restrict narrows a mode; a file system that cannot do it is not an error.
 func (m *macTunnel) restrict(p string, perm os.FileMode) { _ = m.env.FS.Chmod(p, perm) }
@@ -140,6 +148,22 @@ func (m *macTunnel) exited(token string) bool {
 	return len(f) == 1 && f[0] == token
 }
 
+// previousSupervisorAlive is true while the supervisor of an earlier session, this process's or an
+// earlier Core's, is still running: its ready marker names a live process and no exit marker of the
+// same session says it has left. A new supervisor rebuilds the state directory, so starting one
+// next to it would pull the files away from under the old one and leave its hev holding the utun.
+func (m *macTunnel) previousSupervisorAlive() bool {
+	f := m.marker("tun-ready")
+	if len(f) != 2 {
+		return false
+	}
+	pid, err := strconv.ParseInt(f[0], 10, 64)
+	if err != nil || pid <= 0 || !m.env.IsAlive(pid) {
+		return false
+	}
+	return !m.exited(f[1])
+}
+
 func (m *macTunnel) start(configYAML string, opts Options) error {
 	m.op.Lock()
 	defer m.op.Unlock()
@@ -155,8 +179,10 @@ func (m *macTunnel) start(configYAML string, opts Options) error {
 	if err := ValidateMacPlan(opts.RunDirectory, opts.MacInterface); err != nil {
 		return err
 	}
+	if m.previousSupervisorAlive() {
+		return errors.New("The previous tunnel is still shutting down; try again in a few seconds")
+	}
 	dir := opts.RunDirectory
-	stop := m.userFile(dir, "tun-stop")
 	mac := opts.MacInterface
 	ipv4, err := MacIPv4Of(mac.Addresses)
 	if err != nil {
@@ -171,6 +197,12 @@ func (m *macTunnel) start(configYAML string, opts Options) error {
 		return err
 	}
 	token := m.env.NewToken()
+	stop := m.stopFile(dir, token)
+	cfgFile := m.configFile(dir, token)
+	// The hash goes into the script, which anyone can read in ps, while the config holds a password:
+	// a random line that stays in the file makes the hash useless for guessing it.
+	config := configYAML + "\n# " + m.env.NewToken() + "\n"
+	sumConfig := sha256.Sum256([]byte(config))
 	script, err := MacTunSupervisorScript(MacTunSupervisorSpec{
 		InterfaceName: mac.Name,
 		MTU:           mac.MTU,
@@ -178,7 +210,8 @@ func (m *macTunnel) start(configYAML string, opts Options) error {
 		Routes:        mac.Routes,
 		HevExecutable: hevPath,
 		HevSHA256:     sum,
-		HevConfigYAML: configYAML,
+		ConfigFile:    cfgFile,
+		ConfigSHA256:  hex.EncodeToString(sumConfig[:]),
 		StateDir:      m.env.StateDir,
 		StopFile:      stop,
 		Token:         token,
@@ -189,10 +222,15 @@ func (m *macTunnel) start(configYAML string, opts Options) error {
 	}
 
 	// Leftovers of an earlier session, including the hev config (with its SOCKS password) that
-	// older versions kept here.
+	// older versions kept here. The stop files of sessions are not touched: one that was cancelled
+	// during the prompt must still reach a supervisor that gets started anyway.
 	for _, name := range []string{"tun-ready", "tun-error", "tun-stop", "tun-hev.yaml"} {
 		_ = m.env.FS.Remove(m.userFile(dir, name))
 	}
+	if err := m.env.FS.WriteFile(cfgFile, []byte(config), 0o600); err != nil {
+		return err
+	}
+	m.restrict(cfgFile, 0o600)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
@@ -211,6 +249,10 @@ func (m *macTunnel) start(configYAML string, opts Options) error {
 	m.mu.Lock()
 	defer close(done)
 	defer m.mu.Unlock()
+	if m.stopAsked || launchErr != nil {
+		// The supervisor never read the config, or must not: nobody is left to delete it.
+		_ = m.env.FS.Remove(cfgFile)
+	}
 	if m.stopAsked {
 		// Stop came while the prompt was up. Its stop file stays, so a supervisor that got
 		// started anyway leaves before it installs anything.
@@ -247,7 +289,7 @@ func (m *macTunnel) waitReady(timeout time.Duration) error {
 		now := m.env.Now()
 		if !now.Before(deadline) {
 			// Ask the supervisor to clean up whatever it did get done.
-			_ = m.env.FS.WriteFile(m.userFile(dir, "tun-stop"), nil, 0o600)
+			_ = m.env.FS.WriteFile(m.stopFile(dir, token), nil, 0o600)
 			return errors.New("The tunnel did not become ready in time")
 		}
 		if !now.Before(sliceEnd) {
@@ -271,7 +313,7 @@ func (m *macTunnel) stop() error {
 	cancel, done := m.cancelLaunch, m.launchDone
 	m.mu.Unlock()
 
-	if err := m.env.FS.WriteFile(m.userFile(dir, "tun-stop"), nil, 0o600); err != nil {
+	if err := m.env.FS.WriteFile(m.stopFile(dir, token), nil, 0o600); err != nil {
 		return err
 	}
 	if phase == macLaunching {
@@ -298,6 +340,9 @@ func (m *macTunnel) stop() error {
 		}
 		m.env.Sleep(macPollInterval)
 	}
+	// The supervisor is gone, so its stop request and any config it did not get to are done with.
+	_ = m.env.FS.Remove(m.stopFile(dir, token))
+	_ = m.env.FS.Remove(m.configFile(dir, token))
 	m.mu.Lock()
 	if m.token == token {
 		m.phase = macIdle
@@ -314,7 +359,7 @@ func (m *macTunnel) running() bool {
 	if phase != macLaunched {
 		return false
 	}
-	if m.env.FS.Exists(m.userFile(dir, "tun-stop")) {
+	if m.env.FS.Exists(m.stopFile(dir, token)) {
 		return false
 	}
 	pid := m.readyPid(token)

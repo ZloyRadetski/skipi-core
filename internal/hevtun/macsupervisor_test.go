@@ -4,7 +4,9 @@
 package hevtun
 
 import (
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"os"
 	"os/exec"
@@ -26,8 +28,9 @@ const (
 	testHev   = "/Applications/SKIPI.app/Contents/Resources/hev/hev-socks5-tunnel"
 	testSHA   = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 	testState = "/var/run/skipi-hev.501"
-	testStop  = "/Users/test/SKIPI/run/tun-stop"
 	testToken = "00112233445566778899aabbccddeeff"
+	testStop  = "/Users/test/SKIPI/run/tun-stop." + testToken
+	testCfg   = "/Users/test/SKIPI/run/tun-cfg." + testToken
 	testYAML  = "tunnel:\n  mtu: 1400\nsocks5:\n  password: 'it''s secret'\n"
 )
 
@@ -39,7 +42,8 @@ func testSpec(mut func(*MacTunSupervisorSpec)) MacTunSupervisorSpec {
 		Routes:        []string{"0.0.0.0/1", "128.0.0.0/1"},
 		HevExecutable: testHev,
 		HevSHA256:     testSHA,
-		HevConfigYAML: testYAML,
+		ConfigFile:    testCfg,
+		ConfigSHA256:  testSHA,
 		StateDir:      testState,
 		StopFile:      testStop,
 		Token:         testToken,
@@ -90,6 +94,12 @@ func TestEveryAddedRouteIsDeletedOnCleanup(t *testing.T) {
 	wantIn(t, cleanup, `route -n delete -net '0.0.0.0/1' -interface "$IFACE"`)
 	wantIn(t, cleanup, `route -n delete -inet6 -net '::/1' -interface "$IFACE"`)
 	wantIn(t, cleanup, `kill "$HEV_PID"`)
+	// hev is waited for, then killed for good, before the exit marker tells Core it may start again.
+	wantIn(t, cleanup, `kill -0 "$HEV_PID"`)
+	wantIn(t, cleanup, `kill -9 "$HEV_PID"`)
+	if strings.Index(cleanup, "kill -9") > strings.Index(cleanup, `> "$EXIT"`) {
+		t.Fatal("the exit marker must be written after hev is gone:\n" + cleanup)
+	}
 	wantIn(t, cleanup, `"$READY"`)
 	wantIn(t, cleanup, `"$CFG"`)
 }
@@ -110,8 +120,8 @@ func TestRootWritesOnlyIntoItsOwnStateDirectory(t *testing.T) {
 	if strings.Contains(s, "chown") {
 		t.Fatal("nothing may be handed to the user with chown:\n" + s)
 	}
-	if strings.Count(s, "/Users/test") != 1 || !strings.Contains(s, "STOP='"+testStop+"'") {
-		t.Fatal("the user's run directory may appear only once, as the stop file:\n" + s)
+	if strings.Count(s, "/Users/test") != 2 || !strings.Contains(s, "STOP='"+testStop+"'") || !strings.Contains(s, "CFG_SRC='"+testCfg+"'") {
+		t.Fatal("the user's run directory may appear only as the stop file and the config to read:\n" + s)
 	}
 	stateVars := map[string]bool{"READY": true, "ERR": true, "CFG": true, "HEV": true, "EXIT": true, "LOG": true}
 	for _, m := range regexp.MustCompile(`>\s*"?\$([A-Z_]+)"?`).FindAllStringSubmatch(s, -1) {
@@ -131,18 +141,35 @@ func TestScriptRefusesToClobberAndUsesAFixedPath(t *testing.T) {
 	wantIn(t, s, "PATH=/usr/bin:/bin:/usr/sbin:/sbin")
 	// The state directory is rebuilt by root, so no leftover of anyone can sit in it.
 	wantIn(t, s, `rm -rf "$STATE"`)
-	wantIn(t, s, `mkdir -m 755 "$STATE"`)
+	wantIn(t, s, `mkdir "$STATE" && chmod 755 "$STATE"`)
 }
 
-// C2/C3/C7: the config travels inside the script and is written 0600 into the state directory;
-// it never sits in a file the user can swap, and it is removed with the session.
-func TestConfigTravelsInsideTheScript(t *testing.T) {
+// The config holds the SOCKS password and the script is an osascript argument, visible in ps: the
+// script only names the user's 0600 file, root copies it, checks the copy's hash and deletes the
+// original. Everything root creates is private, only the markers Core reads are made readable.
+func TestConfigDoesNotTravelInsideTheScript(t *testing.T) {
 	s := mustScript(t, nil)
-	wantIn(t, s, base64.StdEncoding.EncodeToString([]byte(testYAML)))
-	if strings.Contains(s, "it''s secret") {
-		t.Fatal("the YAML must not be spliced into the script as text")
+	if strings.Contains(s, "base64 -D") || strings.Contains(s, "secret") {
+		t.Fatal("the config must not be in the script:\n" + s)
 	}
-	wantIn(t, s, "umask 077")
+	copyAt := strings.Index(s, `cat "$CFG_SRC" > "$CFG"`)
+	removeAt := strings.Index(s, `rm -f "$CFG_SRC"`)
+	check := strings.Index(s, `shasum -a 256 "$CFG"`)
+	run := strings.Index(s, `"$HEV" "$CFG"`)
+	if copyAt < 0 || removeAt < copyAt || check < removeAt || run < check {
+		t.Fatalf("copy %d, remove %d, check %d, run %d:\n%s", copyAt, removeAt, check, run, s)
+	}
+	wantIn(t, s, "CFG_SHA='"+testSHA+"'")
+	wantIn(t, s, "umask 077\n")
+	if strings.Contains(s, "umask 022\n") {
+		t.Fatal("the script must not run under a world-readable umask:\n" + s)
+	}
+	for _, marker := range []string{`> "$READY"`, `> "$ERR"`, `> "$EXIT"`} {
+		wantIn(t, s, "(umask 022; printf")
+		if !strings.Contains(s, marker+")") {
+			t.Errorf("the marker written with %s must be readable by Core", marker)
+		}
+	}
 }
 
 // C3: root runs a copy of hev it made itself, and only when the copy has the hash Core checked.
@@ -216,7 +243,9 @@ func TestOtherSpecFieldsAreValidated(t *testing.T) {
 		"relative hev":  func(s *MacTunSupervisorSpec) { s.HevExecutable = "hev/hev-socks5-tunnel" },
 		"short hash":    func(s *MacTunSupervisorSpec) { s.HevSHA256 = "abc" },
 		"hash not hex":  func(s *MacTunSupervisorSpec) { s.HevSHA256 = strings.Repeat("z", 64) },
-		"empty yaml":    func(s *MacTunSupervisorSpec) { s.HevConfigYAML = "" },
+		"relative cfg":  func(s *MacTunSupervisorSpec) { s.ConfigFile = "run/tun-cfg" },
+		"cfg newline":   func(s *MacTunSupervisorSpec) { s.ConfigFile = "/Users/test/cfg\nreboot" },
+		"cfg hash":      func(s *MacTunSupervisorSpec) { s.ConfigSHA256 = "abc" },
 		"relative stop": func(s *MacTunSupervisorSpec) { s.StopFile = "run/tun-stop" },
 		"token":         func(s *MacTunSupervisorSpec) { s.Token = "x'; reboot" },
 		"no token":      func(s *MacTunSupervisorSpec) { s.Token = "" },
@@ -331,6 +360,7 @@ type shellRun struct {
 	state   string
 	userDir string
 	stop    string
+	cfg     string
 	tools   string
 	log     string
 	cmd     *exec.Cmd
@@ -370,7 +400,7 @@ func startShellSupervisor(t *testing.T, mut func(*MacTunSupervisorSpec), hevBody
 	if err != nil {
 		t.Skip("no POSIX shell")
 	}
-	for _, tool := range []string{"sha256sum", "base64", "cp", "rm", "mkdir", "chmod", "cut", "sleep"} {
+	for _, tool := range []string{"sha256sum", "base64", "cp", "cat", "rm", "mkdir", "chmod", "cut", "sleep"} {
 		if _, err := exec.LookPath(tool); err != nil {
 			t.Skipf("no %s", tool)
 		}
@@ -378,7 +408,8 @@ func startShellSupervisor(t *testing.T, mut func(*MacTunSupervisorSpec), hevBody
 	root := t.TempDir()
 	r := &shellRun{t: t, state: filepath.Join(root, "state"), userDir: filepath.Join(root, "user"),
 		tools: filepath.Join(root, "tools"), log: filepath.Join(root, "tools.log")}
-	r.stop = filepath.Join(r.userDir, "tun-stop")
+	r.stop = filepath.Join(r.userDir, "tun-stop."+testToken)
+	r.cfg = filepath.Join(r.userDir, "tun-cfg."+testToken)
 	for _, d := range []string{r.userDir, r.tools} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			t.Fatal(err)
@@ -410,7 +441,13 @@ func startShellSupervisor(t *testing.T, mut func(*MacTunSupervisorSpec), hevBody
 	r.stub("shasum", `shift 2; "`+real("sha256sum")+`" "$@"`)
 	r.stub("base64", `"`+real("base64")+`" -d`)
 
+	if err := os.WriteFile(r.cfg, []byte(testYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfgSum := sha256.Sum256([]byte(testYAML))
 	spec := testSpec(func(s *MacTunSupervisorSpec) {
+		s.ConfigFile = posixPath(r.cfg)
+		s.ConfigSHA256 = hex.EncodeToString(cfgSum[:])
 		s.HevExecutable = posixPath(hev)
 		s.HevSHA256 = sum
 		s.StateDir = posixPath(r.state)
@@ -482,7 +519,7 @@ func (r *shellRun) userFilesUntouched() {
 	r.t.Helper()
 	entries, _ := os.ReadDir(r.userDir)
 	for _, e := range entries {
-		if e.Name() == "tun-stop" {
+		if strings.HasPrefix(e.Name(), "tun-stop.") {
 			continue
 		}
 		b, _ := os.ReadFile(filepath.Join(r.userDir, e.Name()))
@@ -512,6 +549,21 @@ func TestShellSupervisorRunsARootCopyAndCleansUpOnStop(t *testing.T) {
 		t.Fatal("hev must run from the copy in the state directory")
 	}
 	r.userFilesUntouched()
+	if _, err := os.Stat(r.cfg); err == nil {
+		t.Error("the user's copy of the config must be deleted once root has it")
+	}
+	if runtime.GOOS != "windows" {
+		for _, f := range []string{"hev.log", "hev.yaml"} {
+			if fi, err := os.Stat(filepath.Join(r.state, f)); err != nil || fi.Mode().Perm()&0o077 != 0 {
+				t.Errorf("%s must be private to root: %v %v", f, fi, err)
+			}
+		}
+		for _, f := range []string{"tun-ready"} {
+			if fi, err := os.Stat(filepath.Join(r.state, f)); err != nil || fi.Mode().Perm()&0o044 != 0o044 {
+				t.Errorf("%s must be readable by Core: %v %v", f, fi, err)
+			}
+		}
+	}
 
 	if err := os.WriteFile(r.stop, nil, 0o644); err != nil {
 		t.Fatal(err)
@@ -530,6 +582,39 @@ func TestShellSupervisorRunsARootCopyAndCleansUpOnStop(t *testing.T) {
 		t.Errorf("routes were not removed:\n%s", log)
 	}
 	r.userFilesUntouched()
+}
+
+// A hev that ignores the polite signal is killed, and the exit marker comes only after it is gone.
+func TestShellSupervisorKillsAHevThatIgnoresTerm(t *testing.T) {
+	r := startShellSupervisor(t, nil, "trap '' TERM\nwhile :; do sleep 1; done", false)
+	r.waitFor("ready", func() bool { return r.read("tun-ready") != "" || r.read("tun-error") != "" })
+	begin := time.Now()
+	if err := os.WriteFile(r.stop, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r.waitFor("exit", r.exited)
+	if got := strings.TrimSpace(r.read("tun-exit")); got != testToken {
+		t.Errorf("exit marker = %q", got)
+	}
+	if waited := time.Since(begin); waited < 2500*time.Millisecond {
+		t.Errorf("cleanup took %v: it must give hev about 3 s before it kills it", waited)
+	}
+}
+
+func TestShellSupervisorRefusesAConfigThatChangedAfterTheCheck(t *testing.T) {
+	r := startShellSupervisor(t, func(s *MacTunSupervisorSpec) { s.ConfigSHA256 = testSHA }, "", false)
+	r.waitFor("exit", r.exited)
+	errText := r.read("tun-error")
+	if !strings.HasPrefix(errText, testToken+"\n") || !strings.Contains(errText, "config changed") {
+		t.Fatalf("error marker = %q", errText)
+	}
+	log, _ := os.ReadFile(r.log)
+	if strings.Contains(string(log), "route -n add") || strings.Contains(string(log), "ifconfig") {
+		t.Fatalf("nothing may be configured with an unchecked config:\n%s", log)
+	}
+	if _, err := os.Stat(r.cfg); err == nil {
+		t.Error("the user's copy of the config must be deleted even when the check fails")
+	}
 }
 
 func TestShellSupervisorRefusesAHevThatChangedAfterTheCheck(t *testing.T) {
