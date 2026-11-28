@@ -170,7 +170,12 @@ jobs:
           MSYS_NO_PATHCONV: '1'
         run: |
           set -euo pipefail
-          bash spike/gen-cert.sh "$RUNNER_TEMP/cert" >/dev/null
+          if [ "${{ matrix.goos }}" = darwin ]; then
+            # macOS ships LibreSSL, whose certificates the macOS verifier rejects ("Unknown critical cert extension").
+            ./probe-bin -gencert "$RUNNER_TEMP/cert"
+          else
+            bash spike/gen-cert.sh "$RUNNER_TEMP/cert" >/dev/null
+          fi
           certdir="$RUNNER_TEMP/cert"
           if [ "${{ matrix.goos }}" = windows ]; then certdir="$(cygpath -m "$certdir")"; sb="$SB_DIR/sing-box.exe"; else sb="$SB_DIR/sing-box"; fi
           if [ "${{ matrix.goos }}" = darwin ]; then

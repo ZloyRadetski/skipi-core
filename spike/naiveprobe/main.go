@@ -129,7 +129,15 @@ func main() {
 	user := flag.String("user", "u1", "")
 	pass := flag.String("pass", "p1", "")
 	n := flag.Int("n", 50, "concurrent streams")
+	gen := flag.String("gencert", "", "write a throwaway CA and server certificate into this directory and exit")
 	flag.Parse()
+	if *gen != "" {
+		if err := genCert(*gen); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 	quic := *mode == "quic"
 	osName += "-" + *mode
 
