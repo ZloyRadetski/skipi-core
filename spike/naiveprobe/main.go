@@ -18,6 +18,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/miekg/dns"
 	"github.com/sagernet/cronet-go"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
@@ -58,6 +59,14 @@ func (dialer) ListenPacket(ctx context.Context, dest M.Socksaddr) (net.PacketCon
 
 var _ N.Dialer = dialer{}
 
+// The tunnel needs no name resolution: the dialer maps every name to loopback.
+func resolve(ctx context.Context, req *dns.Msg) *dns.Msg {
+	resp := new(dns.Msg)
+	resp.SetReply(req)
+	resp.Rcode = dns.RcodeNameError
+	return resp
+}
+
 func rssMB() float64 {
 	if runtime.GOOS == "windows" {
 		out, err := exec.Command("powershell", "-NoProfile", "-Command", fmt.Sprintf("(Get-Process -Id %d).WorkingSet64", os.Getpid())).Output()
@@ -85,6 +94,7 @@ func newClient(server, name, user, pass string, ca []byte, quic bool) (*cronet.N
 		Password:                pass,
 		TrustedRootCertificates: string(ca),
 		Dialer:                  dialer{},
+		DNSResolver:             resolve,
 		QUIC:                    quic,
 	})
 }

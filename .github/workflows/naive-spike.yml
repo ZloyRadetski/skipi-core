@@ -89,6 +89,8 @@ jobs:
           ls -l ../../probe-bin* || true
 
       - name: Fetch libcronet from the cronet-go commit
+        env:
+          MSYS_NO_PATHCONV: '1'
         run: |
           set -euo pipefail
           mkdir -p cronet-src && cd cronet-src
@@ -139,14 +141,20 @@ jobs:
           mkdir -p cronet-lib
           a="cronet-src/lib/${{ matrix.cronetdir }}/libcronet.a"
           echo "libcronet.a sha256=$(shasum -a 256 "$a" | cut -d' ' -f1) size=$(wc -c < "$a" | tr -d ' ')"
-          clang++ -dynamiclib -arch ${{ matrix.arch == 'amd64' && 'x86_64' || 'arm64' }} -mmacosx-version-min=12.0 \
+          if ! clang++ -dynamiclib -arch ${{ matrix.arch == 'amd64' && 'x86_64' || 'arm64' }} -mmacosx-version-min=12.0 \
             -o cronet-lib/libcronet.dylib -install_name @rpath/libcronet.dylib \
             -Wl,-force_load,"$a" -Wl,-exported_symbol,'_Cronet_*' -Wl,-exported_symbol,'_bidirectional_stream*' \
             -lbsm -lpmenergy -lpmsample -lresolv \
             -framework CoreFoundation -framework CoreGraphics -framework CoreText -framework Foundation -framework Security \
             -framework ApplicationServices -framework AppKit -framework IOKit -framework OpenDirectory -framework CFNetwork \
             -framework CoreServices -framework Network -framework SystemConfiguration -framework UniformTypeIdentifiers \
-            -framework CryptoTokenKit -framework LocalAuthentication
+            -framework CryptoTokenKit -framework LocalAuthentication > link.log 2>&1; then
+            cat link.log | tail -n 40
+            echo "::error title=${{ matrix.name }}-dylib-link::$(tail -n 12 link.log | cut -c1-300 | tr '
+' '|')"
+            exit 1
+          fi
+          tail -n 20 link.log
           f=cronet-lib/libcronet.dylib
           sha=$(shasum -a 256 $f | cut -d' ' -f1)
           size=$(wc -c < $f | tr -d ' ')
