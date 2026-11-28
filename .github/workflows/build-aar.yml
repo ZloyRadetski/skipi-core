@@ -40,7 +40,9 @@ jobs:
       - name: Setup Android NDK
         uses: nttld/setup-ndk@v1
         with:
-          ndk-version: r26d
+          # r28 or newer: the cronet archive linked into libgojni.so (NaiveProxy) carries arm64 PAuth
+          # relocations that older linkers reject ("unknown relocation (315)").
+          ndk-version: r28c
           add-to-path: true
 
       - name: Install GoMobile

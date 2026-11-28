@@ -20,7 +20,7 @@ binding rule and how to add an exported function. The exported API is pinned by
 go install golang.org/x/mobile/cmd/gomobile@latest
 gomobile init
 git submodule update --init --recursive   # hev-socks5-tunnel (HEV TUN) and its nested submodules
-export ANDROID_NDK_HOME=/path/to/ndk       # NDK r26d or newer
+export ANDROID_NDK_HOME=/path/to/ndk       # NDK r28 or newer (cronet, see NaiveProxy)
 scripts/build-android.sh                   # -> skipicore.aar
 ```
 
@@ -61,8 +61,18 @@ Chromium network stack. Android links cronet statically (NDK r28 or newer). The 
 (`.dll`, `.so`, `.dylib`) from the folder of the Core library, so a desktop build needs `-tags with_purego`
 (for `go build` and for `go test`) and ships `libcronet` built from the commit pinned in `go.mod`
 (`github.com/sagernet/cronet-go`) beside the library. Without the tag the outbound still parses, and its streams fail
-with "naive: not available in this build". The end-to-end test (`internal/naive/integration_test.go`) runs against
-a local sing-box: `SKIPI_NAIVE_IT=1 SKIPI_CRONET_LIBRARY=<libcronet> SKIPI_NAIVE_SINGBOX=<sing-box> go test -tags with_purego -run Integration ./internal/naive`.
+with "naive: not available in this build".
+
+`scripts/fetch-cronet.sh <linux-amd64|windows-amd64|darwin-arm64|darwin-amd64> <dir>` puts that `libcronet` into
+`<dir>`, checked against pinned SHA-256 sums. cronet-go publishes no dylib for macOS, so there the script links
+`libcronet.dylib` from the pinned `libcronet.a` (macOS host). In an app bundle it may also sit in
+`Contents/Frameworks`; sign it with the same identity as the Core library, or library validation of the hardened
+runtime refuses it.
+
+The end-to-end test (`internal/naive/integration_test.go`, HTTP/2 and HTTP/3) runs against a local sing-box, which
+`scripts/fetch-singbox.sh <platform> <dir>` provides:
+`SKIPI_NAIVE_IT=1 SKIPI_CRONET_LIBRARY=<libcronet> SKIPI_NAIVE_SINGBOX=<sing-box> go test -tags with_purego -run Integration ./internal/naive`.
+CI runs it on Windows, Linux and both macOS architectures.
 
 ## Build (shared library for desktop)
 
@@ -79,7 +89,9 @@ with `git submodule update --init --recursive`). It links into `libskipicore.so`
 
 ```bash
 scripts/build-hev-linux.sh     # -> build/hev/linux-amd64/*.a (patched copy of the submodule, -fPIC)
-GOFLAGS="-modfile=$(go run ./tools/xrayoverlay)" \nCGO_ENABLED=1 go build -buildmode=c-shared -trimpath -ldflags='-s -w -buildid= -checklinkname=0' -o libskipicore.so ./cmd/skipicore-desktop
+scripts/fetch-cronet.sh linux-amd64 .   # -> libcronet.so, shipped beside libskipicore.so
+GOFLAGS="-modfile=$(go run ./tools/xrayoverlay)" \
+CGO_ENABLED=1 go build -tags skipi_hev,with_purego -buildmode=c-shared -trimpath -ldflags='-s -w -buildid= -checklinkname=0' -o libskipicore.so ./cmd/skipicore-desktop
 nm -D libskipicore.so | grep hev_socks5_tunnel_main_from_str   # HEV TUN is in the library
 ```
 
@@ -99,7 +111,8 @@ $env:CGO_ENABLED = "1"
 $env:CC = "gcc"
 $env:CXX = "g++"
 $env:GOFLAGS = "-modfile=$(go run ./tools/xrayoverlay)"
-go build -buildmode=c-shared -trimpath -ldflags='-s -w -buildid= -checklinkname=0' -o skipicore.dll ./cmd/skipicore-desktop
+go build -tags with_purego -buildmode=c-shared -trimpath -ldflags='-s -w -buildid= -checklinkname=0' -o skipicore.dll ./cmd/skipicore-desktop
+bash scripts/fetch-cronet.sh windows-amd64 .   # -> libcronet.dll, shipped beside skipicore.dll
 ```
 
 The command produces `skipicore.dll` and Go's generated C header. The stable

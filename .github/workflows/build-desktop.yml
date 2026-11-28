@@ -42,6 +42,14 @@ jobs:
             mingw-w64-ucrt-x86_64-gcc
           path-type: inherit
 
+      # libcronet for the NaiveProxy outbound, loaded at run time from beside the DLL (internal/naive).
+      - name: Fetch libcronet and the test sing-box
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/fetch-cronet.sh windows-amd64 cronet
+          echo "SKIPI_NAIVE_SINGBOX=$(cygpath -m "$(bash scripts/fetch-singbox.sh windows-amd64 "$RUNNER_TEMP/sing-box")")" >> "$GITHUB_ENV"
+
       - name: Test
         shell: msys2 {0}
         run: |
@@ -49,7 +57,11 @@ jobs:
           export CGO_ENABLED=1
           export CC=gcc
           export CXX=g++
-          go test ./...
+          # The patched xray-core (patches/): the naive outbound registers through it.
+          export GOFLAGS="-modfile=$(go run ./tools/xrayoverlay)"
+          go test -tags with_purego ./...
+          # NaiveProxy end to end over HTTP/2 and HTTP/3 against a local sing-box and the shipped libcronet.
+          SKIPI_NAIVE_IT=1 SKIPI_CRONET_LIBRARY="$(cygpath -m "$PWD/cronet/libcronet.dll")" go test -tags with_purego -run Integration -count=1 ./internal/naive/
 
       # The DLL carries the hev runtime itself (internal/hevpayload), so the host application ships none.
       - name: Download the hev runtime
@@ -69,10 +81,12 @@ jobs:
           export CGO_ENABLED=1
           export CC=gcc
           export CXX=g++
-          # Build against the patched xray-core (patches/xray-geodata); fails if a patch no longer applies.
+          # Build against the patched xray-core (patches/); fails if a patch no longer applies.
           export GOFLAGS="-modfile=$(go run ./tools/xrayoverlay)"
           mkdir -p dist
-          go build -buildmode=c-shared -trimpath -ldflags='-s -w -buildid= -checklinkname=0' -o dist/skipicore.dll ./cmd/skipicore-desktop
+          # with_purego: libcronet is loaded at run time from beside the DLL, which ships with it.
+          go build -tags with_purego -buildmode=c-shared -trimpath -ldflags='-s -w -buildid= -checklinkname=0' -o dist/skipicore.dll ./cmd/skipicore-desktop
+          cp cronet/libcronet.dll dist/
           cp desktop/include/skipicore_desktop.h dist/
 
       - name: Upload desktop library
@@ -101,17 +115,30 @@ jobs:
       - name: Build HEV TUN static libraries
         run: bash scripts/build-hev-linux.sh
 
+      # libcronet for the NaiveProxy outbound, loaded at run time from beside the library (internal/naive).
+      - name: Fetch libcronet and the test sing-box
+        run: |
+          set -euo pipefail
+          bash scripts/fetch-cronet.sh linux-amd64 cronet
+          echo "SKIPI_NAIVE_SINGBOX=$(bash scripts/fetch-singbox.sh linux-amd64 "$RUNNER_TEMP/sing-box")" >> "$GITHUB_ENV"
+
       - name: Test and build shared library
         run: |
+          set -euo pipefail
           export CGO_ENABLED=1
           export CC=gcc
           export CXX=g++
-          # Build against the patched xray-core (patches/xray-geodata); fails if a patch no longer applies.
+          # Build against the patched xray-core (patches/); fails if a patch no longer applies.
           export GOFLAGS="-modfile=$(go run ./tools/xrayoverlay)"
           # skipi_hev links the HEV TUN static libraries built above; without it Linux builds use the stub.
-          go test -tags skipi_hev ./...
+          # with_purego: libcronet is loaded at run time from beside the library, which ships with it.
+          tags=skipi_hev,with_purego
+          go test -tags "$tags" ./...
+          # NaiveProxy end to end over HTTP/2 and HTTP/3 against a local sing-box and the shipped libcronet.
+          SKIPI_NAIVE_IT=1 SKIPI_CRONET_LIBRARY="$PWD/cronet/libcronet.so" go test -tags "$tags" -run Integration -count=1 ./internal/naive/
           mkdir -p dist
-          go build -tags skipi_hev -buildmode=c-shared -trimpath -ldflags='-s -w -buildid= -checklinkname=0' -o dist/libskipicore.so ./cmd/skipicore-desktop
+          go build -tags "$tags" -buildmode=c-shared -trimpath -ldflags='-s -w -buildid= -checklinkname=0' -o dist/libskipicore.so ./cmd/skipicore-desktop
+          cp cronet/libcronet.so dist/
           cp desktop/include/skipicore_desktop.h dist/
 
       - name: Verify HEV TUN is linked into the library
@@ -134,8 +161,14 @@ jobs:
   # macOS and Windows run hev as a process of its own (see internal/hevtun). The runtime is built
   # or packaged here and embedded into the Core library, so the app ships and downloads no hev.
   macos:
-    name: Build desktop library (macOS)
-    runs-on: macos-15
+    name: Build desktop library (macOS ${{ matrix.arch }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: arm64, os: macos-15 }
+          - { arch: amd64, os: macos-15-intel }
 
     steps:
       - name: Check out source
@@ -153,23 +186,34 @@ jobs:
       - name: Build hev-socks5-tunnel and put it into the payload
         run: bash scripts/stage-hev-payload.sh macos
 
-      - name: Vet and build shared library
+      # cronet-go publishes only libcronet.a for macOS; the script links libcronet.dylib from it.
+      - name: Link libcronet and fetch the test sing-box
+        run: |
+          set -euo pipefail
+          bash scripts/fetch-cronet.sh darwin-${{ matrix.arch }} cronet
+          echo "SKIPI_NAIVE_SINGBOX=$(bash scripts/fetch-singbox.sh darwin-${{ matrix.arch }} "$RUNNER_TEMP/sing-box")" >> "$GITHUB_ENV"
+
+      - name: Vet, test NaiveProxy and build shared library
         run: |
           set -euo pipefail
           export CGO_ENABLED=1
-          # Build against the patched xray-core (patches/xray-geodata); fails if a patch no longer applies.
+          # Build against the patched xray-core (patches/); fails if a patch no longer applies.
           export GOFLAGS="-modfile=$(go run ./tools/xrayoverlay)"
-          # The tests run on Linux and Windows; here the macOS-only code (hevtun_darwin, netbind) must compile.
-          go vet ./...
-          arch="$(uname -m)"
+          # The full suite runs on Linux and Windows. Here the macOS-only code (hevtun_darwin, netbind) must
+          # compile, and the NaiveProxy outbound, whose library lookup and UDP sockets differ per OS, must work.
+          go vet -tags with_purego ./...
+          go test -tags with_purego ./internal/naive/
+          SKIPI_NAIVE_IT=1 SKIPI_CRONET_LIBRARY="$PWD/cronet/libcronet.dylib" go test -tags with_purego -run Integration -count=1 ./internal/naive/
           mkdir -p dist
-          go build -buildmode=c-shared -trimpath -ldflags='-s -w -buildid= -checklinkname=0' -o "dist/libskipicore-macos-$arch.dylib" ./cmd/skipicore-desktop
+          # with_purego: libcronet is loaded at run time from beside the library or the bundle's Frameworks.
+          go build -tags with_purego -buildmode=c-shared -trimpath -ldflags='-s -w -buildid= -checklinkname=0' -o "dist/libskipicore-macos-${{ matrix.arch }}.dylib" ./cmd/skipicore-desktop
+          cp cronet/libcronet.dylib "dist/libcronet-macos-${{ matrix.arch }}.dylib"
           cp desktop/include/skipicore_desktop.h dist/
 
       - name: Upload desktop library
         uses: actions/upload-artifact@v4
         with:
-          name: skipicore-desktop-macos
+          name: skipicore-desktop-macos-${{ matrix.arch }}
           path: dist/
           if-no-files-found: error
 
@@ -213,16 +257,30 @@ jobs:
           name: skipicore-desktop-linux-amd64
           path: dist-linux
 
-      - name: Download macOS Artifact
+      - name: Download macOS Artifacts
         uses: actions/download-artifact@v4
         with:
-          name: skipicore-desktop-macos
+          pattern: skipicore-desktop-macos-*
           path: dist-macos
+          merge-multiple: true
 
       - name: Package Release Assets
         run: |
           mkdir -p release-assets
           cp dist-macos/libskipicore-macos-*.dylib release-assets/
+          # libcronet (NaiveProxy) on its own as well, for hosts that take the bare libraries; it must be
+          # installed beside the Core library as libcronet.dll, libcronet.so or libcronet.dylib.
+          cp dist-macos/libcronet-macos-*.dylib release-assets/
+          cp dist-windows/libcronet.dll release-assets/
+          cp dist-linux/libcronet.so release-assets/
+          # Per architecture, the two libraries under the names they load by.
+          for arch in arm64 amd64; do
+            pkg="$(mktemp -d)"
+            cp "dist-macos/libskipicore-macos-$arch.dylib" "$pkg/libskipicore.dylib"
+            cp "dist-macos/libcronet-macos-$arch.dylib" "$pkg/libcronet.dylib"
+            cp dist-macos/skipicore_desktop.h "$pkg/"
+            (cd "$pkg" && zip -9 -r "$GITHUB_WORKSPACE/release-assets/skipicore-macos-$arch.zip" .)
+          done
           find dist-windows -name "skipicore.dll" -exec cp {} release-assets/ \;
           (cd dist-windows && zip -9 -r ../release-assets/skipicore-windows-amd64.zip .)
           find dist-linux -name "libskipicore.so" -exec cp {} release-assets/ \;
