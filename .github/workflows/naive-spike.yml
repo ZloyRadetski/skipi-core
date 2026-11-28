@@ -150,8 +150,7 @@ jobs:
             -framework CoreServices -framework Network -framework SystemConfiguration -framework UniformTypeIdentifiers \
             -framework CryptoTokenKit -framework LocalAuthentication > link.log 2>&1; then
             cat link.log | tail -n 40
-            echo "::error title=${{ matrix.name }}-dylib-link::$(tail -n 12 link.log | cut -c1-300 | tr '
-' '|')"
+            echo "::error title=${{ matrix.name }}-dylib-link::$(tail -n 12 link.log | cut -c1-300 | tr -s '[:space:]' ' ')"
             exit 1
           fi
           tail -n 20 link.log
