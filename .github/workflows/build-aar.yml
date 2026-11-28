@@ -42,6 +42,7 @@ jobs:
           java-version: '17'
 
       - name: Setup Android NDK
+        id: setup-ndk
         uses: nttld/setup-ndk@v1
         with:
           # r28 or newer: the cronet archive linked into libgojni.so (NaiveProxy) carries arm64 PAuth
@@ -69,6 +70,9 @@ jobs:
         # scripts/build-android.sh builds the HEV TUN static libraries (NDK) and then runs gomobile bind.
         env:
           GOMOBILE_EXTRA_FLAGS: -v
+          # The runner presets ANDROID_NDK_HOME to its own NDK (27.x, too old for cronet); use the one set up above.
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+          ANDROID_NDK_ROOT: ${{ steps.setup-ndk.outputs.ndk-path }}
         run: bash scripts/build-android.sh
 
       - name: Upload AAR Artifact
