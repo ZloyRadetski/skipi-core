@@ -63,3 +63,19 @@ func TestUnicastIfValueV4IsTheInterfaceIndexInNetworkByteOrder(t *testing.T) {
 		t.Fatalf("UnicastIfValueV4 = %#x", got)
 	}
 }
+
+func TestDefaultAdapterFallsBackToIPv6OnlyWithoutAnyIPv4Gateway(t *testing.T) {
+	adapters := []Adapter{
+		{Index: 30, Name: "skipi0", Up: true, HasGatewayV6: true, MetricV6: 1},
+		{Index: 12, Name: "Ethernet", Up: true, HasGatewayV6: true, MetricV6: 50},
+		{Index: 15, Name: "Wi-Fi", Up: true, HasGatewayV6: true, MetricV6: 40},
+	}
+	if index, ok := DefaultAdapter(adapters, "skipi0"); !ok || index != 15 {
+		t.Fatalf("DefaultAdapter = %d, %v; want 15", index, ok)
+	}
+	// An IPv4 gateway anywhere keeps IPv4 preference, even with a worse metric.
+	adapters = append(adapters, Adapter{Index: 40, Name: "Dock", Up: true, HasGateway: true, Metric: 999})
+	if index, ok := DefaultAdapter(adapters, "skipi0"); !ok || index != 40 {
+		t.Fatalf("DefaultAdapter = %d, %v; want 40", index, ok)
+	}
+}

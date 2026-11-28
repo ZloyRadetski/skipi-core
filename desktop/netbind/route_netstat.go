@@ -8,8 +8,8 @@ import (
 	"strings"
 )
 
-// DefaultInterfaceFromNetstat returns the interface of the first usable IPv4 default route in the
-// text of `netstat -rn -f inet` on macOS, which lists the primary service first. A route is usable
+// DefaultInterfaceFromNetstat returns the interface of the first usable default route in the
+// text of `netstat -rn -f inet` (or `-f inet6`, same layout) on macOS, which lists the primary service first. A route is usable
 // when it is up (U) and has a gateway address (G, and the gateway is an IP, not `link#N`).
 // Interfaces whose name starts with utun are tunnels and the one named by exclude is SKIPI's own,
 // so neither is chosen while the tunnel's routes are installed.

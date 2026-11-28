@@ -14,29 +14,44 @@ type Adapter struct {
 	Name       string
 	Up         bool
 	HasGateway bool
-	Loopback   bool
+	// HasGatewayV6 and MetricV6 are the IPv6 counterparts, used only when no adapter has an IPv4 gateway.
+	HasGatewayV6 bool
+	Loopback     bool
 	// Metric ranks the adapters; lower wins. On Windows it is the default route's metric plus the
 	// interface metric, as the system adds them.
-	Metric uint32
+	Metric   uint32
+	MetricV6 uint32
 }
 
 // DefaultAdapter returns the index of the up, non-loopback adapter with an IPv4 gateway and the
-// lowest metric, ties going to the lower index. The tunnel named by exclude is never chosen
+// lowest metric (or, when none has one, the same for IPv6), ties going to the lower index. The tunnel named by exclude is never chosen
 // (compared ignoring case, as Windows adapter names are), so the result stays the physical link
 // while the tunnel's own routes are installed.
 func DefaultAdapter(adapters []Adapter, exclude string) (uint32, bool) {
+	if index, ok := defaultAdapterFamily(adapters, exclude, false); ok {
+		return index, true
+	}
+	// An IPv6-only uplink has no IPv4 gateway anywhere.
+	return defaultAdapterFamily(adapters, exclude, true)
+}
+
+func defaultAdapterFamily(adapters []Adapter, exclude string, v6 bool) (uint32, bool) {
 	var best *Adapter
+	var bestMetric uint32
 	for i := range adapters {
 		candidate := &adapters[i]
-		if !candidate.Up || !candidate.HasGateway || candidate.Loopback {
+		hasGateway, metric := candidate.HasGateway, candidate.Metric
+		if v6 {
+			hasGateway, metric = candidate.HasGatewayV6, candidate.MetricV6
+		}
+		if !candidate.Up || !hasGateway || candidate.Loopback {
 			continue
 		}
 		if exclude != "" && strings.EqualFold(candidate.Name, exclude) {
 			continue
 		}
-		if best == nil || candidate.Metric < best.Metric ||
-			(candidate.Metric == best.Metric && candidate.Index < best.Index) {
-			best = candidate
+		if best == nil || metric < bestMetric || (metric == bestMetric && candidate.Index < best.Index) {
+			best, bestMetric = candidate, metric
 		}
 	}
 	if best == nil {

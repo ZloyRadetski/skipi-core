@@ -55,3 +55,14 @@ func TestTheEffectiveDefaultRouteMetricPicksThePhysicalLink(t *testing.T) {
 		t.Fatalf("got %d %v", index, ok)
 	}
 }
+
+func TestDefaultRouteMetricsFamilySeparatesIPv6(t *testing.T) {
+	table := forwardTable([3]uint32{19, 0, 7}, [3]uint32{14, 0, 9})
+	binary.LittleEndian.PutUint16(table[forwardTableHeader+forwardRowSize+forwardRowFamily:], afInet6)
+	if got := defaultRouteMetricsFamily(table, afInet6); len(got) != 1 || got[14] != 9 {
+		t.Fatalf("v6 got %v", got)
+	}
+	if got := defaultRouteMetrics(table); len(got) != 1 || got[19] != 7 {
+		t.Fatalf("v4 got %v", got)
+	}
+}

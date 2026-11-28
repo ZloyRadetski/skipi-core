@@ -37,3 +37,19 @@ func TestIfIndexCacheDoesNotCacheFailures(t *testing.T) {
 		t.Fatalf("calls = %d", calls)
 	}
 }
+
+func TestIfIndexCacheForgetMakesTheNextLookupResolveAgain(t *testing.T) {
+	index := 5
+	c := newIfIndexCache(func(string) (int, error) { return index, nil }, time.Minute, time.Now)
+	if got, cached, _ := c.lookup("en0"); got != 5 || cached {
+		t.Fatalf("first lookup = %d cached=%v", got, cached)
+	}
+	index = 7 // the adapter was replugged
+	if got, cached, _ := c.lookup("en0"); got != 5 || !cached {
+		t.Fatalf("second lookup = %d cached=%v", got, cached)
+	}
+	c.forget("en0")
+	if got, cached, _ := c.lookup("en0"); got != 7 || cached {
+		t.Fatalf("after forget = %d cached=%v", got, cached)
+	}
+}

@@ -18,11 +18,10 @@ import (
 func NewSystemBinder(exclude string) *Binder {
 	return &Binder{
 		Lookup: func() (string, bool) {
-			table, err := os.ReadFile("/proc/net/route")
-			if err != nil {
-				return "", false
-			}
-			return DefaultInterface(string(table), exclude)
+			// A missing file (no IPv6 in the kernel) reads as an empty table.
+			v4, _ := os.ReadFile("/proc/net/route")
+			v6, _ := os.ReadFile("/proc/net/ipv6_route")
+			return defaultInterfaceAnyFamily(string(v4), string(v6), exclude)
 		},
 		Bind: func(fd uintptr, iface string) error {
 			return unix.BindToDevice(int(fd), iface)

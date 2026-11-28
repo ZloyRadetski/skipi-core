@@ -92,24 +92,28 @@ func systemAdapters() ([]Adapter, error) {
 			return nil, err
 		}
 	}
-	routeMetrics, routeErr := windowsDefaultRouteMetrics()
+	routeMetrics, routeErr := windowsDefaultRouteMetrics(windows.AF_INET, afInet)
+	routeMetricsV6, routeErrV6 := windowsDefaultRouteMetrics(windows.AF_INET6, afInet6)
 	var adapters []Adapter
 	for current := (*windows.IpAdapterAddresses)(unsafe.Pointer(&buffer[0])); current != nil; current = current.Next {
 		adapters = append(adapters, Adapter{
 			Index:      current.IfIndex,
 			Name:       windows.UTF16PtrToString(current.FriendlyName),
 			Up:         current.OperStatus == windows.IfOperStatusUp,
-			HasGateway: hasIPv4Gateway(current),
+			HasGateway: hasGateway(current, windows.AF_INET),
 			Loopback:   current.IfType == windows.IF_TYPE_SOFTWARE_LOOPBACK,
 			Metric:     effectiveMetric(current.IfIndex, current.Ipv4Metric, routeMetrics, routeErr == nil),
+
+			HasGatewayV6: hasGateway(current, windows.AF_INET6),
+			MetricV6:     effectiveMetric(current.Ipv6IfIndex, current.Ipv6Metric, routeMetricsV6, routeErrV6 == nil),
 		})
 	}
 	return adapters, nil
 }
 
-func hasIPv4Gateway(adapter *windows.IpAdapterAddresses) bool {
+func hasGateway(adapter *windows.IpAdapterAddresses, family uint16) bool {
 	for gateway := adapter.FirstGatewayAddress; gateway != nil; gateway = gateway.Next {
-		if gateway.Address.Sockaddr != nil && gateway.Address.Sockaddr.Addr.Family == windows.AF_INET {
+		if gateway.Address.Sockaddr != nil && gateway.Address.Sockaddr.Addr.Family == family {
 			return true
 		}
 	}
@@ -122,17 +126,17 @@ var (
 	procFreeMibTable       = iphlpapi.NewProc("FreeMibTable")
 )
 
-// windowsDefaultRouteMetrics reads the IPv4 forwarding table and returns each interface's lowest
-// default-route metric.
-func windowsDefaultRouteMetrics() (map[uint32]uint32, error) {
+// windowsDefaultRouteMetrics reads the forwarding table of one address family and returns each
+// interface's lowest default-route metric.
+func windowsDefaultRouteMetrics(winFamily int, family uint16) (map[uint32]uint32, error) {
 	var table unsafe.Pointer
-	if r, _, _ := procGetIpForwardTable2.Call(uintptr(windows.AF_INET), uintptr(unsafe.Pointer(&table))); r != 0 {
+	if r, _, _ := procGetIpForwardTable2.Call(uintptr(winFamily), uintptr(unsafe.Pointer(&table))); r != 0 {
 		return nil, windows.Errno(r)
 	}
 	defer procFreeMibTable.Call(uintptr(table))
 	count := int(*(*uint32)(table))
 	raw := unsafe.Slice((*byte)(table), forwardTableHeader+count*forwardRowSize)
-	return defaultRouteMetrics(append([]byte(nil), raw...)), nil
+	return defaultRouteMetricsFamily(append([]byte(nil), raw...), family), nil
 }
 
 // effectiveMetric is what Windows ranks routes by: the default route's metric plus the interface

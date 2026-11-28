@@ -35,12 +35,20 @@ type Binder struct {
 	announced bool
 	// refreshing is set while one background lookup runs; everyone else keeps the previous answer.
 	refreshing bool
-	reported   map[string]bool
+	// lostAt is when a refresh first found no interface after a good answer, see lostGrace.
+	lostAt   time.Time
+	reported map[string]bool
 }
+
+// lostGrace is how long the last good interface keeps serving after a refresh finds none. A roam between
+// Wi-Fi access points, a slow route query or a default route briefly gone would otherwise leave the sockets
+// unbound, and an unbound proxy socket follows the system routes back into the tunnel. A gone interface costs
+// nothing extra: binding to it fails and the socket follows the routes, as it would without the grace.
+const lostGrace = 10 * time.Second
 
 func (b *Binder) Enable() {
 	b.mu.Lock()
-	b.enabled, b.refreshed = true, time.Time{}
+	b.enabled, b.refreshed, b.lostAt = true, time.Time{}, time.Time{}
 	b.mu.Unlock()
 }
 
@@ -89,7 +97,18 @@ func (b *Binder) refresh() {
 		b.mu.Unlock()
 		return
 	}
-	changed := b.store(iface, ok, b.Now())
+	now := b.Now()
+	if !ok && b.ok {
+		if b.lostAt.IsZero() {
+			b.lostAt = now
+		}
+		if now.Sub(b.lostAt) < lostGrace {
+			b.refreshed = now
+			b.mu.Unlock()
+			return
+		}
+	}
+	changed := b.store(iface, ok, now)
 	onChoose := b.OnChoose
 	b.mu.Unlock()
 	if changed && onChoose != nil {
@@ -101,6 +120,7 @@ func (b *Binder) refresh() {
 func (b *Binder) store(iface string, ok bool, now time.Time) bool {
 	changed := !b.announced || iface != b.iface || ok != b.ok
 	b.iface, b.ok, b.refreshed, b.announced = iface, ok, now, true
+	b.lostAt = time.Time{}
 	return changed
 }
 

@@ -227,3 +227,44 @@ func TestBindFDPinsAnExistingSocketToThePhysicalInterface(t *testing.T) {
 		t.Fatal("a failed bind must be reported to the caller, which then refuses the socket")
 	}
 }
+
+// One lookup that finds no interface (a roam, a slow route query) must not unbind the sockets at once: an
+// unbound proxy socket follows the routes back into the tunnel. The last good interface serves for lostGrace.
+func TestBinderKeepsTheLastInterfaceThroughABriefLoss(t *testing.T) {
+	var bound []string
+	iface, ok := "wlan0", true
+	now := time.Unix(0, 0)
+	b := &Binder{
+		Lookup: func() (string, bool) { return iface, ok },
+		Bind:   func(_ uintptr, name string) error { bound = append(bound, name); return nil },
+		TTL:    time.Second,
+		Now:    func() time.Time { return now },
+	}
+	b.Enable()
+	_ = b.Control("tcp", "203.0.113.7:443", fakeConn{3})
+
+	iface, ok = "", false
+	now = now.Add(2 * time.Second)
+	b.refresh()
+	now = now.Add(lostGrace - time.Second)
+	b.refresh()
+	_ = b.Control("tcp", "203.0.113.7:443", fakeConn{4})
+	if len(bound) != 2 || bound[1] != "wlan0" {
+		t.Fatalf("bound = %v, want wlan0 kept within the grace", bound)
+	}
+
+	now = now.Add(2 * time.Second)
+	b.refresh()
+	if got, has := b.current(); has {
+		t.Fatalf("still bound to %q after the grace", got)
+	}
+
+	iface, ok = "eth0", true
+	b.refresh()
+	iface, ok = "", false
+	now = now.Add(time.Second)
+	b.refresh()
+	if got, _ := b.current(); got != "eth0" {
+		t.Fatalf("got %q, want a new loss to start a new grace", got)
+	}
+}

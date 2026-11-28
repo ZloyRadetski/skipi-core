@@ -15,12 +15,19 @@ const (
 	forwardRowPrefixLen = 40 // DestinationPrefix.PrefixLength
 	forwardRowMetric    = 84 // Metric
 	afInet              = 2
+	afInet6             = 23
 )
 
 // defaultRouteMetrics returns, for each interface index, the lowest metric among its IPv4 default
 // routes (0.0.0.0/0) in a MIB_IPFORWARD_TABLE2 buffer. Windows ranks routes by this metric plus the
 // interface's own, so the interface metric alone does not tell which adapter carries the traffic.
 func defaultRouteMetrics(table []byte) map[uint32]uint32 {
+	return defaultRouteMetricsFamily(table, afInet)
+}
+
+// defaultRouteMetricsFamily is defaultRouteMetrics for one address family (afInet or afInet6; ::/0
+// has prefix length 0 too).
+func defaultRouteMetricsFamily(table []byte, family uint16) map[uint32]uint32 {
 	metrics := make(map[uint32]uint32)
 	if len(table) < forwardTableHeader {
 		return metrics
@@ -32,7 +39,7 @@ func defaultRouteMetrics(table []byte) map[uint32]uint32 {
 			break
 		}
 		row := table[start : start+forwardRowSize]
-		if binary.LittleEndian.Uint16(row[forwardRowFamily:]) != afInet || row[forwardRowPrefixLen] != 0 {
+		if binary.LittleEndian.Uint16(row[forwardRowFamily:]) != family || row[forwardRowPrefixLen] != 0 {
 			continue
 		}
 		index := binary.LittleEndian.Uint32(row[forwardRowIfIndex:])
