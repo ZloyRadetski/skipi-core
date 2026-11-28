@@ -29,7 +29,7 @@ func TestLightlyUsedLinkIsNotStarved(t *testing.T) {
 	got := map[string]int{}
 	for i := 0; i < 8; i++ {
 		sl := s.AcquireFor(Fam4, nil)
-		got[sl.Name]++
+		got[sl.Name()]++
 		s.track(sl, Fam4) // AcquireFor already counted it
 	}
 	if got["B"] < 2 {

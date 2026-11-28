@@ -94,7 +94,7 @@ func TestParallelFlowsStillUseThePhoneInFull(t *testing.T) {
 		t.Fatalf("want 4/4 once the links are busy, got Wi-Fi=%d iPhone=%d", w, ph)
 	}
 	for i, sl := range p[:standbyFlows] {
-		if sl.Name != "Wi-Fi" {
+		if sl.Name() != "Wi-Fi" {
 			t.Fatalf("flow %d went to the phone before Wi-Fi was busy", i)
 		}
 	}

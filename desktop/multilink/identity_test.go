@@ -6,6 +6,7 @@ package multilink
 import (
 	"net"
 	"testing"
+	"time"
 
 	"github.com/ZloyRadetski/skipi-core/desktop/multilink/nics"
 )
@@ -52,4 +53,36 @@ func TestAdapterWithoutIDIsKeyedByName(t *testing.T) {
 	if got := s.Snapshot()[0].LimitMbps; got != 5 {
 		t.Fatalf("got limit %v, want 5", got)
 	}
+}
+
+// A rename or replug rewrites the slot's name and index while dials and the counter tick read them without
+// the scheduler's lock; under -race this fails if they are plain fields again.
+func TestRenameWhileDialingIsRaceFree(t *testing.T) {
+	eth := nics.Nic{ID: "{guid-1}", Name: "Ethernet 2", Index: 7, IP: net.ParseIP("10.0.0.1"), Weight: 1}
+	s := NewScheduler([]nics.Nic{eth})
+	sl := s.AcquireFor(Fam4, nil)
+	defer s.ReleaseFor(sl, Fam4)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 200; i++ {
+			n := eth
+			if i%2 == 1 {
+				n.Name, n.Index = "Home line", 9
+			}
+			s.Update([]nics.Nic{n})
+		}
+	}()
+	for i := 0; i < 200; i++ {
+		_ = sl.Control(false)
+		if name := sl.Name(); name != "Ethernet 2" && name != "Home line" {
+			t.Fatalf("read a torn name %q", name)
+		}
+		if idx := sl.Index(); idx != 7 && idx != 9 {
+			t.Fatalf("read index %d", idx)
+		}
+		s.Tick(time.Second)
+	}
+	<-done
 }

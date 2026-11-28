@@ -19,7 +19,7 @@ func nic(name, ip string, w float64) nics.Nic {
 func countBy(picks []*Slot, name string) int {
 	n := 0
 	for _, p := range picks {
-		if p.Name == name {
+		if p.Name() == name {
 			n++
 		}
 	}
@@ -193,7 +193,7 @@ func TestReleaseFreesNic(t *testing.T) {
 	s.Acquire(nil)
 	s.Release(first)
 	if got := s.Acquire(nil); got != first {
-		t.Fatalf("want the released NIC %s, got %s", first.Name, got.Name)
+		t.Fatalf("want the released NIC %s, got %s", first.Name(), got.Name())
 	}
 }
 
@@ -204,7 +204,7 @@ func TestFailCooldown(t *testing.T) {
 	bad := s.Snapshot()[0]
 	var badSlot *Slot
 	for _, sl := range s.slots {
-		if sl.Name == bad.Name {
+		if sl.Name() == bad.Name {
 			badSlot = sl
 		}
 	}
@@ -242,12 +242,12 @@ func TestProbeStateTiers(t *testing.T) {
 	// A is up, B is unprobed, C is dead: only A gets flows while it is the best tier.
 	for i := 0; i < 5; i++ {
 		if got := s.Acquire(nil); got != a {
-			t.Fatalf("flow %d went to %s, want the probed-up NIC", i, got.Name)
+			t.Fatalf("flow %d went to %s, want the probed-up NIC", i, got.Name())
 		}
 	}
 	s.SetState(a, Fam4, false) // now B (unknown) beats the two dead ones
 	if got := s.Acquire(nil); got != b {
-		t.Fatalf("want unprobed NIC over dead ones, got %s", got.Name)
+		t.Fatalf("want unprobed NIC over dead ones, got %s", got.Name())
 	}
 	s.SetState(b, Fam4, false) // everything dead: still serve, never an outage
 	if s.Acquire(nil) == nil {
@@ -255,7 +255,7 @@ func TestProbeStateTiers(t *testing.T) {
 	}
 	s.SetState(c, Fam4, true) // a recovered NIC takes over immediately
 	if got := s.Acquire(nil); got != c {
-		t.Fatalf("recovered NIC should win, got %s", got.Name)
+		t.Fatalf("recovered NIC should win, got %s", got.Name())
 	}
 }
 
@@ -291,7 +291,7 @@ func TestIPv6OnlyGoesToNicsWithV6(t *testing.T) {
 	n6.IP6 = net.ParseIP("2001:db8::2")
 	s := NewScheduler([]nics.Nic{nic("A", "10.0.0.1", 1), n6})
 	for i := 0; i < 4; i++ {
-		if got := s.AcquireFor(Fam6, nil); got == nil || got.Name != "B" {
+		if got := s.AcquireFor(Fam6, nil); got == nil || got.Name() != "B" {
 			t.Fatalf("v6 flow %d went to %v, want the only v6-capable NIC B", i, got)
 		}
 	}
@@ -318,13 +318,13 @@ func TestV6StateIsIndependentOfV4(t *testing.T) {
 	for i := 0; i < 4; i++ {
 		got := s.AcquireFor(Fam6, nil)
 		if got != b {
-			t.Fatalf("v6 flow %d went to %s, want B", i, got.Name)
+			t.Fatalf("v6 flow %d went to %s, want B", i, got.Name())
 		}
 		s.ReleaseFor(got, Fam6)
 	}
 	seen := map[string]bool{}
 	for i := 0; i < 4; i++ {
-		seen[s.AcquireFor(Fam4, nil).Name] = true
+		seen[s.AcquireFor(Fam4, nil).Name()] = true
 	}
 	if !seen["A"] || !seen["B"] {
 		t.Fatalf("v4 should still use both NICs, got %v", seen)
@@ -525,7 +525,7 @@ func TestCappedLinkIsNotLiftedByTheFloor(t *testing.T) {
 	got := map[string]int{}
 	for range 9 {
 		sl := s.AcquireFor(Fam4, nil)
-		got[sl.Name]++
+		got[sl.Name()]++
 		s.track(sl, Fam4)
 	}
 	if got["B"] > 1 {
@@ -596,7 +596,7 @@ func TestAcquireUsableCountsAndPicks(t *testing.T) {
 	}
 	for _, sl := range s.slots {
 		if sl.active.Load() != 0 {
-			t.Fatalf("%s holds a slot it was not given", sl.Name)
+			t.Fatalf("%s holds a slot it was not given", sl.Name())
 		}
 	}
 }

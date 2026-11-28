@@ -107,7 +107,7 @@ func (d *Dialer) Dial(ctx context.Context, src net.Address, dest net.Destination
 		if sl.Handle() != 0 || bindsLinkItself() {
 			conn, err = dialBound(attemptCtx, sl, family, dest, sockopt, keepAlive)
 		} else {
-			pinned := d.pinned(sockopt, sl.Name, keepAlive)
+			pinned := d.pinned(sockopt, sl.Name(), keepAlive)
 			var from net.Address
 			if dest.Address.Family().IsIP() {
 				from = net.IPAddress(sl.IP(family))

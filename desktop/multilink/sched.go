@@ -44,9 +44,11 @@ type slotAddr struct{ ip4, ip6 net.IP }
 
 // Slot is a NIC plus its live counters. Counters are atomic so the data path never takes a lock.
 type Slot struct {
-	ID    string
-	Name  string
-	Index int
+	ID string
+	// name and index change in place when the link is replugged or renamed (Update) while dials and the
+	// counter tick read them without s.mu, so they are atomic like handle.
+	name  atomic.Pointer[string]
+	index atomic.Int64
 	// Handle is the host's name for the link (see nics.Nic.Handle); it changes when the network reconnects.
 	handle atomic.Uint64
 	key    string
@@ -127,7 +129,25 @@ func (sl *Slot) Control(v6 bool) func(network, address string, c syscall.RawConn
 	if h := sl.handle.Load(); h != 0 {
 		return nics.ForceHandle(h)
 	}
-	return nics.ForceEgress(sl.Index, v6)
+	return nics.ForceEgress(sl.Index(), v6)
+}
+
+// Name is the link's current OS name.
+func (sl *Slot) Name() string {
+	if n := sl.name.Load(); n != nil {
+		return *n
+	}
+	return ""
+}
+
+// Index is the link's current OS interface index.
+func (sl *Slot) Index() int { return int(sl.index.Load()) }
+
+func (sl *Slot) setIdentity(name string, index int) {
+	if cur := sl.name.Load(); cur == nil || *cur != name {
+		sl.name.Store(&name)
+	}
+	sl.index.Store(int64(index))
 }
 
 func (sl *Slot) ip(f Family) net.IP {
@@ -270,7 +290,8 @@ func (s *Scheduler) Update(nics []nics.Nic) {
 			}
 		}
 		if found == nil {
-			sl := &Slot{ID: n.ID, Name: n.Name, Index: n.Index, key: key, weight: [2]float64{n.Weight, n.Weight}, present: true}
+			sl := &Slot{ID: n.ID, key: key, weight: [2]float64{n.Weight, n.Weight}, present: true}
+			sl.setIdentity(n.Name, n.Index)
 			sl.addr.Store(na)
 			sl.handle.Store(n.Handle)
 			sl.phone.Store(n.Phone)
@@ -279,7 +300,7 @@ func (s *Scheduler) Update(nics []nics.Nic) {
 			continue
 		}
 		found.present = true
-		found.Name, found.Index = n.Name, n.Index
+		found.setIdentity(n.Name, n.Index)
 		handleChanged := found.handle.Swap(n.Handle) != n.Handle
 		found.phone.Store(n.Phone)
 		if !s.auto {
@@ -347,7 +368,7 @@ func (s *Scheduler) Tick(dt time.Duration) {
 	var sampleBuf [8]sample
 	samples := sampleBuf[:0]
 	for _, sl := range slots {
-		in, out, ok := nics.Octets(sl.Index)
+		in, out, ok := nics.Octets(sl.Index())
 		samples = append(samples, sample{in, out, ok})
 	}
 
@@ -623,7 +644,7 @@ func (s *Scheduler) Snapshot() []SlotStats {
 	for _, sl := range s.slots {
 		a := sl.addr.Load()
 		st := SlotStats{
-			ID: sl.ID, Name: sl.Name, State: "-", State6: "-", Present: sl.present,
+			ID: sl.ID, Name: sl.Name(), State: "-", State6: "-", Present: sl.present,
 			Weight: sl.weight[Fam4], Weight6: sl.weight[Fam6],
 			Active: sl.active.Load(), Total: sl.total.Load(), Failed: sl.failed.Load(),
 			BytesIn:  sl.bytesIn[Fam4].Load() + sl.bytesIn[Fam6].Load(),
