@@ -171,8 +171,20 @@ func main() {
 	notice("cold-load-newclient", time.Since(t0).String())
 	t0 = time.Now()
 	if err := c.Start(); err != nil {
-		fail("start", err.Error())
-		os.Exit(1)
+		// Custom trusted roots may be unsupported by a given libcronet build; retry with the system store
+		// (the workflow installs the CA there on macOS).
+		notice("ca-pem-start-error", err.Error()+fmt.Sprintf(" (pem %d bytes)", len(caPEM)))
+		c.Close()
+		caPEM = nil
+		c, err = newClient(*server, *name, *user, *pass, caPEM, quic)
+		if err == nil {
+			err = c.Start()
+		}
+		if err != nil {
+			fail("start", err.Error())
+			os.Exit(1)
+		}
+		notice("ca-fallback", "system trust store used instead of TrustedRootCertificates")
 	}
 	notice("start", time.Since(t0).String())
 
