@@ -1,0 +1,193 @@
+name: Naive desktop spike
+
+# Feasibility spike (branch spike/naive-desktop only): NaiveProxy through cronet-go in purego mode
+# on desktop. Builds only the core library and the probe; never builds the app.
+
+on:
+  push:
+    branches: [spike/naive-desktop]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CRONET_GO_COMMIT: ccefd17767e7b91299e0d54a6b1bb0468cf9173f
+  SINGBOX_VERSION: 1.14.6
+
+jobs:
+  spike:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-amd64, os: ubuntu-latest, goos: linux, arch: amd64, sbplat: linux-amd64, sbext: tar.gz, cronetdir: linux_amd64 }
+          - { name: macos-arm64, os: macos-15, goos: darwin, arch: arm64, sbplat: darwin-arm64, sbext: tar.gz, cronetdir: darwin_arm64 }
+          - { name: macos-amd64, os: macos-15-intel, goos: darwin, arch: amd64, sbplat: darwin-amd64, sbext: tar.gz, cronetdir: darwin_amd64 }
+          - { name: windows-amd64, os: windows-latest, goos: windows, arch: amd64, sbplat: windows-amd64, sbext: zip, cronetdir: windows_amd64 }
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          check-latest: true
+
+      - name: Set up GCC (Windows)
+        if: matrix.goos == 'windows'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+          path-type: inherit
+
+      - name: Build core library (Linux, macOS)
+        if: matrix.goos != 'windows'
+        run: |
+          set -euo pipefail
+          export CGO_ENABLED=1
+          # Patched xray-core overlay, as in build-desktop.yml.
+          export GOFLAGS="-modfile=$(go run ./tools/xrayoverlay)"
+          mkdir -p dist
+          if [ "${{ matrix.goos }}" = linux ]; then out=dist/libskipicore.so; else out=dist/libskipicore.dylib; fi
+          go build -tags with_purego -buildmode=c-shared -trimpath -ldflags='-s -w -buildid= -checklinkname=0' -o "$out" ./cmd/skipicore-desktop
+          size=$(wc -c < "$out" | tr -d ' ')
+          echo "core lib $out: $size bytes"
+          echo "::notice title=${{ matrix.name }}-core-lib-size::$out $size bytes (with_purego, no hev)"
+
+      - name: Build core library (Windows)
+        if: matrix.goos == 'windows'
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          export CGO_ENABLED=1 CC=gcc CXX=g++
+          export GOFLAGS="-modfile=$(go run ./tools/xrayoverlay)"
+          mkdir -p dist
+          go build -tags with_purego -buildmode=c-shared -trimpath -ldflags='-s -w -buildid= -checklinkname=0' -o dist/skipicore.dll ./cmd/skipicore-desktop
+          size=$(wc -c < dist/skipicore.dll | tr -d ' ')
+          echo "core lib dist/skipicore.dll: $size bytes"
+          echo "::notice title=${{ matrix.name }}-core-lib-size::dist/skipicore.dll $size bytes (with_purego, no hev)"
+
+      - name: Build the probe
+        working-directory: spike/naiveprobe
+        run: |
+          set -euo pipefail
+          CGO_ENABLED=0 go build -tags with_purego -o ../../probe-bin ./
+          ls -l ../../probe-bin* || true
+
+      - name: Fetch libcronet from the cronet-go commit
+        run: |
+          set -euo pipefail
+          mkdir -p cronet-src && cd cronet-src
+          git init -q .
+          git remote add origin https://github.com/sagernet/cronet-go.git
+          git sparse-checkout set --no-cone "/lib/${{ matrix.cronetdir }}/"
+          git fetch -q --depth=1 --filter=blob:none origin "$CRONET_GO_COMMIT"
+          git checkout -q FETCH_HEAD
+          ls -l "lib/${{ matrix.cronetdir }}/"
+
+      - name: Download sing-box ${{ env.SINGBOX_VERSION }}
+        run: |
+          set -euo pipefail
+          base="sing-box-$SINGBOX_VERSION-${{ matrix.sbplat }}"
+          url="https://github.com/SagerNet/sing-box/releases/download/v$SINGBOX_VERSION/$base.${{ matrix.sbext }}"
+          mkdir -p sb && cd sb
+          curl -fsSL -o archive "$url"
+          if [ "${{ matrix.sbext }}" = zip ]; then unzip -q archive; else tar xzf archive; fi
+          ls -lR "$base"
+          echo "SB_DIR=$PWD/$base" >> "$GITHUB_ENV"
+
+      - name: Provide libcronet (Linux, Windows)
+        if: matrix.goos != 'darwin'
+        run: |
+          set -euo pipefail
+          if [ "${{ matrix.goos }}" = linux ]; then f=libcronet.so; else f=libcronet.dll; fi
+          mkdir -p cronet-lib
+          cp "cronet-src/lib/${{ matrix.cronetdir }}/$f" cronet-lib/$f
+          sha=$(sha256sum cronet-lib/$f | cut -d' ' -f1)
+          size=$(wc -c < cronet-lib/$f | tr -d ' ')
+          echo "$f sha256=$sha size=$size (cronet-go $CRONET_GO_COMMIT lib/${{ matrix.cronetdir }})"
+          echo "::notice title=${{ matrix.name }}-libcronet::$f size=$size sha256=$sha source=cronet-go@${CRONET_GO_COMMIT:0:12}/lib/${{ matrix.cronetdir }}"
+          # Compare with the file sing-box ships next to its binary, if any.
+          if [ -f "$SB_DIR/$f" ]; then
+            sbsha=$(sha256sum "$SB_DIR/$f" | cut -d' ' -f1)
+            echo "::notice title=${{ matrix.name }}-libcronet-vs-singbox::sing-box archive $f sha256=$sbsha identical=$([ "$sha" = "$sbsha" ] && echo yes || echo no)"
+          else
+            echo "::notice title=${{ matrix.name }}-libcronet-vs-singbox::sing-box archive ships no $f"
+          fi
+          echo "CRONET_LIB=$PWD/cronet-lib/$f" >> "$GITHUB_ENV"
+
+      # The go branch has only libcronet.a for macOS and sing-box links it statically. Try to turn the
+      # static archive into a loadable dylib.
+      - name: Link libcronet.dylib from libcronet.a (macOS)
+        if: matrix.goos == 'darwin'
+        run: |
+          set -euo pipefail
+          mkdir -p cronet-lib
+          a="cronet-src/lib/${{ matrix.cronetdir }}/libcronet.a"
+          echo "libcronet.a sha256=$(shasum -a 256 "$a" | cut -d' ' -f1) size=$(wc -c < "$a" | tr -d ' ')"
+          clang++ -dynamiclib -arch ${{ matrix.arch == 'amd64' && 'x86_64' || 'arm64' }} -mmacosx-version-min=12.0 \
+            -o cronet-lib/libcronet.dylib -install_name @rpath/libcronet.dylib \
+            -Wl,-force_load,"$a" -Wl,-exported_symbol,'_Cronet_*' -Wl,-exported_symbol,'_bidirectional_stream*' \
+            -lbsm -lpmenergy -lpmsample -lresolv \
+            -framework CoreFoundation -framework CoreGraphics -framework CoreText -framework Foundation -framework Security \
+            -framework ApplicationServices -framework AppKit -framework IOKit -framework OpenDirectory -framework CFNetwork \
+            -framework CoreServices -framework Network -framework SystemConfiguration -framework UniformTypeIdentifiers \
+            -framework CryptoTokenKit -framework LocalAuthentication
+          f=cronet-lib/libcronet.dylib
+          sha=$(shasum -a 256 $f | cut -d' ' -f1)
+          size=$(wc -c < $f | tr -d ' ')
+          nm -gU $f | grep -c ' _Cronet_' || true
+          echo "::notice title=${{ matrix.name }}-libcronet::libcronet.dylib linked from libcronet.a (cronet-go@${CRONET_GO_COMMIT:0:12}) size=$size sha256=$sha"
+          echo "CRONET_LIB=$PWD/cronet-lib/libcronet.dylib" >> "$GITHUB_ENV"
+
+      - name: Generate certificate and start the naive inbound
+        run: |
+          set -euo pipefail
+          bash spike/gen-cert.sh "$RUNNER_TEMP/cert" >/dev/null
+          certdir="$RUNNER_TEMP/cert"
+          if [ "${{ matrix.goos }}" = windows ]; then certdir="$(cygpath -m "$certdir")"; sb="$SB_DIR/sing-box.exe"; else sb="$SB_DIR/sing-box"; fi
+          sed "s#CERTDIR#$certdir#g" spike/server.json > "$RUNNER_TEMP/server.json"
+          chmod +x "$sb" || true
+          "$sb" version | head -3
+          nohup "$sb" run -c "$RUNNER_TEMP/server.json" > "$RUNNER_TEMP/singbox.log" 2>&1 &
+          sleep 5
+          cat "$RUNNER_TEMP/singbox.log"
+
+      - name: Probe h2
+        id: h2
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          ./probe-bin -mode h2 -lib "$CRONET_LIB" -ca "$RUNNER_TEMP/cert/ca.pem" 2>&1 | tee probe-h2.log
+
+      - name: Probe quic
+        id: quic
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          ./probe-bin -mode quic -lib "$CRONET_LIB" -ca "$RUNNER_TEMP/cert/ca.pem" 2>&1 | tee probe-quic.log
+
+      - name: sing-box log
+        if: always()
+        run: tail -n 60 "$RUNNER_TEMP/singbox.log" || true
+
+      - name: Verdict
+        if: always()
+        run: |
+          echo "h2=${{ steps.h2.outcome }} quic=${{ steps.quic.outcome }}"
+          echo "::notice title=${{ matrix.name }}-verdict::h2=${{ steps.h2.outcome }} quic=${{ steps.quic.outcome }}"
+          if [ "${{ steps.h2.outcome }}" != success ] || [ "${{ steps.quic.outcome }}" != success ]; then exit 1; fi

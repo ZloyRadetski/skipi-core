@@ -1,0 +1,12 @@
+{
+  "log": {"level": "info"},
+  "inbounds": [{
+    "type": "naive", "tag": "naive-in",
+    "listen": "127.0.0.1", "listen_port": 18443,
+    "users": [{"username": "u1", "password": "p1"}],
+    "tls": {"enabled": true, "server_name": "naive.example.com",
+      "certificate_path": "CERTDIR/server.pem",
+      "key_path": "CERTDIR/server.key"}
+  }],
+  "outbounds": [{"type": "direct", "tag": "direct"}]
+}
