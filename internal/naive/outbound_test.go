@@ -292,3 +292,159 @@ func TestConcurrentProcessCallsOnOneHandler(t *testing.T) {
 		t.Fatalf("opened = %d, started = %d", opened, f.started())
 	}
 }
+
+func TestProcessWithoutOutboundsReturnsTheNoTargetError(t *testing.T) {
+	p, f, _ := newTestPool(t)
+	h := testHandler(t, testConfig("naive.example.com"), p)
+	err := h.Process(context.Background(), newTestLink().link, nil)
+	if !errors.Is(err, errNoTarget) {
+		t.Fatalf("err = %v, want %v", err, errNoTarget)
+	}
+	if f.started() != 0 {
+		t.Fatal("an engine was started without a target")
+	}
+}
+
+// dataStream is a stream that serves size bytes of a counting pattern, then ends.
+type dataStream struct {
+	net.Conn
+	size, sent int
+}
+
+func (s *dataStream) Read(p []byte) (int, error) {
+	if s.sent >= s.size {
+		return 0, io.EOF
+	}
+	n := min(len(p), s.size-s.sent)
+	for i := range n {
+		p[i] = byte((s.sent + i) * 7)
+	}
+	s.sent += n
+	return n, nil
+}
+func (s *dataStream) Write(p []byte) (int, error) { return len(p), nil }
+func (s *dataStream) Close() error                { return nil }
+
+func TestChunkReaderKeepsLargeTransfersIntact(t *testing.T) {
+	const size = 5<<20 + 123
+	r := newChunkReader(&dataStream{size: size})
+	pos, reads := 0, 0
+	for {
+		mb, err := r.ReadMultiBuffer()
+		for _, b := range mb {
+			if b.Len() > buf.Size {
+				t.Fatalf("buffer of %d bytes, want at most %d", b.Len(), buf.Size)
+			}
+			for _, c := range b.Bytes() {
+				if c != byte(pos*7) {
+					t.Fatalf("byte %d = %d, want %d", pos, c, byte(pos*7))
+				}
+				pos++
+			}
+		}
+		buf.ReleaseMulti(mb)
+		reads++
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if pos != size {
+		t.Fatalf("got %d bytes, want %d", pos, size)
+	}
+	// 8 KiB reads would take 641 of them; the reader must have grown to the large chunk.
+	if reads > size/chunkMax+10 {
+		t.Fatalf("%d reads for %d bytes, the read size did not grow", reads, size)
+	}
+}
+
+// dataThenError returns its last data together with the error, as io.Reader allows.
+type dataThenError struct {
+	net.Conn
+	done bool
+}
+
+func (c *dataThenError) Read(p []byte) (int, error) {
+	if c.done {
+		return 0, io.ErrUnexpectedEOF
+	}
+	c.done = true
+	return copy(p, "tail"), io.ErrUnexpectedEOF
+}
+
+func TestChunkReaderDeliversDataBeforeTheError(t *testing.T) {
+	r := newChunkReader(&dataThenError{})
+	mb, err := r.ReadMultiBuffer()
+	if err != nil || string(readAll(mb)) != "tail" {
+		t.Fatalf("first read = %q, %v", readAll(mb), err)
+	}
+	if _, err := r.ReadMultiBuffer(); err != io.ErrUnexpectedEOF {
+		t.Fatalf("second read error = %v", err)
+	}
+}
+
+func TestProcessDeliversALargeResponseIntact(t *testing.T) {
+	p, f, _ := newTestPool(t)
+	const size = 3<<20 + 5
+	f.dial = func(ctx context.Context, network string, dest M.Socksaddr) (net.Conn, error) {
+		return &dataStream{size: size}, nil
+	}
+	h := testHandler(t, testConfig("naive.example.com"), p)
+	l := newTestLink()
+	done := make(chan error, 1)
+	go func() { done <- h.Process(processCtx(tcpTarget("example.org", 80)), l.link, nil) }()
+
+	pos := 0
+	for pos < size {
+		mb, err := l.down.ReadMultiBuffer()
+		if err != nil {
+			t.Fatalf("after %d bytes: %v", pos, err)
+		}
+		for _, b := range mb {
+			for _, c := range b.Bytes() {
+				if c != byte(pos*7) {
+					t.Fatalf("byte %d = %d, want %d", pos, c, byte(pos*7))
+				}
+				pos++
+			}
+		}
+		buf.ReleaseMulti(mb)
+	}
+	_ = l.up.Close()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Process = %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Process did not end")
+	}
+}
+
+// BenchmarkDownlink measures the relay of the response side with the 32 KiB reads against xray's 8 KiB ones.
+func BenchmarkDownlink(b *testing.B) {
+	const size = 8 << 20
+	for _, tc := range []struct {
+		name string
+		new  func(net.Conn) buf.Reader
+	}{
+		{"chunk", func(c net.Conn) buf.Reader { return newChunkReader(c) }},
+		{"xray8k", func(c net.Conn) buf.Reader { return buf.NewReader(c) }},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.SetBytes(size)
+			for range b.N {
+				r := tc.new(&dataStream{size: size})
+				for {
+					mb, err := r.ReadMultiBuffer()
+					buf.ReleaseMulti(mb)
+					if err != nil {
+						break
+					}
+				}
+			}
+		})
+	}
+}

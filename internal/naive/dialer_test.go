@@ -6,7 +6,9 @@ package naive
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -305,4 +307,105 @@ func TestDialerFollowsTheNewestEnvironment(t *testing.T) {
 		t.Fatalf("dial after the environment changed: %v", err)
 	}
 	conn.Close()
+}
+
+// raceDialer is a dialer whose per-address dialling the test scripts.
+func raceDialer(dial func(ctx context.Context, ip net.IP) (net.Conn, error)) (N.Dialer, *fakeDNS) {
+	fake := &fakeDNS{answers: map[string][]net.IP{"naive.example.com": {net.ParseIP("2001:db8::1"), net.ParseIP("192.0.2.1")}}}
+	d := newTestDialer(&dialEnv{dns: fake}, nil).(*dialer)
+	d.dialAddress = func(ctx context.Context, env *dialEnv, nw xnet.Network, ip net.IP, port uint16) (net.Conn, error) {
+		return dial(ctx, ip)
+	}
+	return d, fake
+}
+
+func TestDialerRacesAHangingAddress(t *testing.T) {
+	var cancelled atomic.Bool
+	hung := make(chan struct{})
+	d, _ := raceDialer(func(ctx context.Context, ip net.IP) (net.Conn, error) {
+		if ip.To4() == nil { // the blackholed IPv6 address
+			<-ctx.Done()
+			cancelled.Store(true)
+			close(hung)
+			return nil, ctx.Err()
+		}
+		c, _ := net.Pipe()
+		return c, nil
+	})
+	start := time.Now()
+	conn, err := d.DialContext(context.Background(), "tcp", M.ParseSocksaddrHostPort("naive.example.com", 443))
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn.Close()
+	if elapsed < raceDelay/2 || elapsed > 2*time.Second {
+		t.Fatalf("dial took %v, want about %v", elapsed, raceDelay)
+	}
+	select {
+	case <-hung:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the losing attempt was not cancelled")
+	}
+}
+
+func TestDialerClosesALoserThatConnectsAnyway(t *testing.T) {
+	loser, loserPeer := net.Pipe()
+	defer loserPeer.Close()
+	d, _ := raceDialer(func(ctx context.Context, ip net.IP) (net.Conn, error) {
+		if ip.To4() == nil {
+			<-ctx.Done() // cancelled, but the socket was made at the same moment
+			return loser, nil
+		}
+		c, _ := net.Pipe()
+		return c, nil
+	})
+	conn, err := d.DialContext(context.Background(), "tcp", M.ParseSocksaddrHostPort("naive.example.com", 443))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	loserPeer.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := loserPeer.Read(make([]byte, 1)); err != io.EOF {
+		t.Fatalf("the loser's connection was not closed: %v", err)
+	}
+}
+
+func TestDialerStartsTheNextAddressAtOnceWhenOneFails(t *testing.T) {
+	d, _ := raceDialer(func(ctx context.Context, ip net.IP) (net.Conn, error) {
+		if ip.To4() == nil {
+			return nil, errors.New("network is unreachable")
+		}
+		c, _ := net.Pipe()
+		return c, nil
+	})
+	start := time.Now()
+	conn, err := d.DialContext(context.Background(), "tcp", M.ParseSocksaddrHostPort("naive.example.com", 443))
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn.Close()
+	if elapsed := time.Since(start); elapsed > raceDelay/2 {
+		t.Fatalf("dial took %v after an immediate failure, want no wait", elapsed)
+	}
+}
+
+func TestDialerRaceReportsTheLastErrorAndObeysTheContext(t *testing.T) {
+	d, _ := raceDialer(func(ctx context.Context, ip net.IP) (net.Conn, error) {
+		return nil, errors.New("refused " + ip.String())
+	})
+	_, err := d.DialContext(context.Background(), "tcp", M.ParseSocksaddrHostPort("naive.example.com", 443))
+	if err == nil || !strings.Contains(err.Error(), "refused") {
+		t.Fatalf("err = %v", err)
+	}
+
+	d, _ = raceDialer(func(ctx context.Context, ip net.IP) (net.Conn, error) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	if _, err := d.DialContext(ctx, "tcp", M.ParseSocksaddrHostPort("naive.example.com", 443)); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("err = %v, want the context's", err)
+	}
 }

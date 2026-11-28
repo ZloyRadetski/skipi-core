@@ -6,6 +6,8 @@
 package naive
 
 import (
+	"errors"
+	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -48,5 +50,46 @@ func TestDefaultLookupNamesTheFolderOfTheRunningCode(t *testing.T) {
 	_, err = platformFactory(engineSpec{Config: testConfig("naive.example.com")})
 	if err == nil || !strings.Contains(filepath.ToSlash(err.Error()), filepath.ToSlash(dir)) || !strings.Contains(err.Error(), libraryFileName(runtime.GOOS)) {
 		t.Fatalf("err = %v, want the expected path in %s", err, dir)
+	}
+}
+
+// A libcronet that is found but does not load is tried once, not again for every stream; a replaced file is
+// tried afresh.
+func TestLibraryThatDoesNotLoadIsNotRetried(t *testing.T) {
+	libraryMu.Lock()
+	loaded := libraryLoaded
+	libraryMu.Unlock()
+	if loaded {
+		t.Skip("libcronet is already loaded in this process")
+	}
+	path := filepath.Join(t.TempDir(), libraryFileName(runtime.GOOS))
+	if err := os.WriteFile(path, []byte("not a library"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(envLibrary, path)
+	calls := 0
+	prev := loadCronet
+	loadCronet = func(string) error { calls++; return errors.New("bad image") }
+	t.Cleanup(func() {
+		libraryMu.Lock()
+		loadCronet, loadFailure.err = prev, nil
+		libraryMu.Unlock()
+	})
+
+	for i := 0; i < 3; i++ {
+		if err := loadLibrary(); err == nil || !strings.Contains(err.Error(), "bad image") {
+			t.Fatalf("err = %v, want the load error", err)
+		}
+	}
+	if calls != 1 {
+		t.Fatalf("loaded %d times, want 1", calls)
+	}
+
+	if err := os.WriteFile(path, []byte("a replaced library file"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = loadLibrary()
+	if calls != 2 {
+		t.Fatalf("loaded %d times after the file was replaced, want 2", calls)
 	}
 }

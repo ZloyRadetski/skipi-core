@@ -24,6 +24,9 @@ import (
 // eat the whole connect budget. The last address gets what the context allows.
 const attemptTimeout = 6 * time.Second
 
+// raceDelay is how long an address has to connect before the next one is started alongside it.
+const raceDelay = 250 * time.Millisecond
+
 // dialer is the N.Dialer of an engine: it opens the sockets cronet runs the HTTP/2 or HTTP/3 session over, to the
 // naive server.
 //
@@ -41,6 +44,8 @@ const attemptTimeout = 6 * time.Second
 type dialer struct {
 	env     *atomic.Pointer[dialEnv]
 	sockopt *internet.SocketConfig
+	// dialAddress opens one socket to one address; nil means dialIP. Tests replace it.
+	dialAddress func(ctx context.Context, env *dialEnv, nw xnet.Network, ip net.IP, port uint16) (net.Conn, error)
 }
 
 func newDialer(env *atomic.Pointer[dialEnv], sockopt *internet.SocketConfig) N.Dialer {
@@ -96,32 +101,116 @@ func (d *dialer) dialChain(ctx context.Context, env *dialEnv, nw xnet.Network, d
 	return conn, nil
 }
 
-// dialSystem resolves the name and dials the addresses in turn.
+// dialSystem resolves the name and dials the addresses, racing them (RFC 8305, "happy eyeballs"): the first address
+// starts at once, each next one after raceDelay or as soon as the one before it fails, and the first connection
+// made wins. A blackholed address (typically IPv6 on a network that has none) therefore costs a fraction of a second,
+// not its whole timeout, on every new socket.
 func (d *dialer) dialSystem(ctx context.Context, env *dialEnv, nw xnet.Network, destination M.Socksaddr) (net.Conn, error) {
 	ips, err := d.resolve(ctx, env, destination)
 	if err != nil {
 		return nil, err
 	}
+	dial := d.dialAddress
+	if dial == nil {
+		dial = d.dialIP
+	}
+	return raceDial(ctx, ips, func(ctx context.Context, ip net.IP) (net.Conn, error) {
+		return dial(ctx, env, nw, ip, destination.Port)
+	})
+}
+
+// raceDial dials the addresses as dialSystem describes and returns the winner. Every other attempt is cancelled and
+// a connection it still manages to make is closed. As before the race, an address that has another behind it gets
+// attemptTimeout and the last one what the context allows.
+func raceDial(ctx context.Context, ips []net.IP, dial func(context.Context, net.IP) (net.Conn, error)) (net.Conn, error) {
+	if len(ips) == 0 {
+		return nil, xdns.ErrEmptyResponse
+	}
+	type result struct {
+		conn net.Conn
+		err  error
+	}
+	raceCtx, cancelRace := context.WithCancel(ctx)
+	results := make(chan result, len(ips)) // big enough that no attempt ever blocks on its send
+
+	started := 0
+	startNext := func() {
+		ip := ips[started]
+		last := started == len(ips)-1
+		started++
+		go func() {
+			attempt, cancel := raceCtx, context.CancelFunc(func() {})
+			if !last {
+				attempt, cancel = context.WithTimeout(raceCtx, attemptTimeout)
+			}
+			defer cancel()
+			conn, err := dial(attempt, ip)
+			results <- result{conn, err}
+		}()
+	}
+	// finish cancels the race and closes what the attempts still in the air make after it.
+	finish := func(pending int) {
+		cancelRace()
+		if pending > 0 {
+			go func() {
+				for ; pending > 0; pending-- {
+					if r := <-results; r.conn != nil {
+						_ = r.conn.Close()
+					}
+				}
+			}()
+		}
+	}
+
+	delay := time.NewTimer(raceDelay)
+	defer delay.Stop()
+	startNext()
+	pending := 1
 	var lastErr error
-	for i, ip := range ips {
-		attempt, cancel := ctx, context.CancelFunc(func() {})
-		if i < len(ips)-1 {
-			attempt, cancel = context.WithTimeout(ctx, attemptTimeout)
-		}
-		conn, err := d.dialIP(attempt, env, nw, ip, destination.Port)
-		cancel()
-		if err == nil {
-			return conn, nil
-		}
-		lastErr = err
-		if ctx.Err() != nil {
+	for {
+		select {
+		case r := <-results:
+			pending--
+			if r.err == nil {
+				finish(pending)
+				return r.conn, nil
+			}
+			lastErr = r.err
+			if ctx.Err() != nil {
+				finish(pending)
+				return nil, ctx.Err()
+			}
+			switch {
+			case started < len(ips):
+				startNext() // the one before failed: no reason to wait
+				pending++
+				resetTimer(delay, raceDelay)
+			case pending == 0:
+				finish(0)
+				return nil, lastErr
+			}
+		case <-delay.C:
+			if started < len(ips) {
+				startNext()
+				pending++
+				delay.Reset(raceDelay)
+			}
+		case <-ctx.Done():
+			finish(pending)
 			return nil, ctx.Err()
 		}
 	}
-	if lastErr == nil {
-		lastErr = xdns.ErrEmptyResponse
+}
+
+// resetTimer restarts a timer that may have fired and not been read.
+func resetTimer(t *time.Timer, d time.Duration) {
+	if !t.Stop() {
+		select {
+		case <-t.C:
+		default:
+		}
 	}
-	return nil, lastErr
+	t.Reset(d)
 }
 
 func (d *dialer) dialIP(ctx context.Context, env *dialEnv, nw xnet.Network, ip net.IP, port uint16) (net.Conn, error) {

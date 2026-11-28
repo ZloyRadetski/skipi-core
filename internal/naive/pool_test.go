@@ -473,3 +473,72 @@ func TestPoolPassesTheWindowAndAdaptersToTheFactory(t *testing.T) {
 		t.Fatalf("spec = %+v", f.specs[0])
 	}
 }
+
+// closerClient is a fake client that counts CloseAllConnections, as the cronet client has it.
+type closerClient struct {
+	*fakeClient
+	closedAll atomic.Int64
+}
+
+func (c *closerClient) CloseAllConnections() { c.closedAll.Add(1) }
+
+func TestPoolCloseAllConnectionsReachesStartedEngines(t *testing.T) {
+	p, _, _ := newTestPool(t)
+	made := map[string]*closerClient{}
+	var mu sync.Mutex
+	p.start = func(spec engineSpec) (client, error) {
+		c := &closerClient{fakeClient: &fakeClient{}}
+		mu.Lock()
+		made[spec.Config.Address] = c
+		mu.Unlock()
+		return c, nil
+	}
+	started := acquire(p, testConfig("a.example.com"), nil)
+	useOnce(t, started)
+	_ = acquire(p, testConfig("b.example.com"), nil) // never started: nothing to close
+
+	p.closeAllConnections()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(made) != 1 || made["a.example.com"].closedAll.Load() != 1 {
+		t.Fatalf("started engines = %d, closed = %v", len(made), made)
+	}
+	if made["a.example.com"].closed.Load() {
+		t.Fatal("the engine itself was closed, only its connections should go")
+	}
+	// A client without the method (the plain fake) is skipped without a panic.
+	p2, _, _ := newTestPool(t)
+	useOnce(t, acquire(p2, testConfig("c.example.com"), nil))
+	p2.closeAllConnections()
+}
+
+func TestPoolReleaseClearsItsOwnEnvironmentOnly(t *testing.T) {
+	p, _, _ := newTestPool(t)
+	cfg := testConfig("a.example.com")
+	one, two := &dialEnv{dns: &fakeDNS{}}, &dialEnv{dns: &fakeDNS{}}
+	a := acquire(p, cfg, nil)
+	b := acquire(p, cfg, nil)
+	_, done, err := a.use(context.Background(), one)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done()
+	a.release()
+	if a.engine.env.Load() != nil {
+		t.Fatal("a closed handler's environment is still attached to the engine")
+	}
+
+	_, done, err = b.use(context.Background(), two)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done()
+	c := acquire(p, cfg, nil) // a restarted core's handler
+	_, done, _ = c.use(context.Background(), one)
+	done()
+	b.release() // the older handler closing must not take away the newer one's environment
+	if a.engine.env.Load() != one {
+		t.Fatal("a handler's close cleared an environment that is not its own")
+	}
+}

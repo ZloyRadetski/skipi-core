@@ -43,6 +43,35 @@ type client interface {
 	Close() error
 }
 
+// connectionCloser is what the cronet NaiveClient offers besides client: dropping every connection of the engine
+// (HTTP/2 and QUIC sessions, streams included) while the engine itself stays up. It is a separate interface so the
+// fake clients of the tests need not have it.
+type connectionCloser interface {
+	CloseAllConnections()
+}
+
+// CloseAllConnections drops every connection of every started engine, the open streams too, and makes the next
+// stream open a new session. Warm engines outlive a core restart (idleTimeout), and their sessions are bound to the
+// network that was current when they were made, so the core calls this when the network changes.
+func CloseAllConnections() { defaultPool.closeAllConnections() }
+
+func (p *pool) closeAllConnections() {
+	p.mu.Lock()
+	var clients []client
+	for _, e := range p.engines {
+		if e.client != nil {
+			clients = append(clients, e.client)
+		}
+	}
+	p.mu.Unlock()
+	// Outside the lock: closing a connection calls back into the engine's threads, which must not wait for the pool.
+	for _, c := range clients {
+		if cc, ok := c.(connectionCloser); ok {
+			cc.CloseAllConnections()
+		}
+	}
+}
+
 // engineSpec is everything a factory needs to make and start one client.
 type engineSpec struct {
 	Config *Config
@@ -168,6 +197,7 @@ type startCall struct {
 type lease struct {
 	engine   *engine
 	released atomic.Bool
+	env      *dialEnv // the last environment this lease gave the engine; guarded by pool.mu
 }
 
 // acquire registers one more holder of the engine for key, creating the (not yet started) engine if needed.
@@ -193,6 +223,13 @@ func (l *lease) release() {
 	e.pool.mu.Lock()
 	defer e.pool.mu.Unlock()
 	e.refs--
+	// The handler is closed, and so is the Xray instance it belonged to: Chromium reconnecting a session of the warm
+	// engine must not dial through that instance. Only this lease's own environment goes; one that a newer handler
+	// stored stays. This runs under pool.mu, as does the store in use, so a stream that is starting is either
+	// stored before the clear (and cleared) or sees the released lease and never stores.
+	if l.env != nil {
+		e.env.CompareAndSwap(l.env, nil)
+	}
 	e.settleLocked()
 }
 
@@ -210,8 +247,9 @@ func (l *lease) use(ctx context.Context, env *dialEnv) (client, func(), error) {
 		if e.client != nil {
 			e.inflight++
 			c := e.client
-			p.mu.Unlock()
+			l.env = env
 			e.env.Store(env)
+			p.mu.Unlock()
 			return c, e.finish, nil
 		}
 		call := e.starting

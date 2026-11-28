@@ -22,6 +22,7 @@ package naive
 import (
 	"context"
 	"errors"
+	"net"
 	"net/netip"
 	"sync"
 
@@ -116,6 +117,9 @@ func (h *Handler) Close() error {
 // half-close (HTTP).
 func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer internet.Dialer) error {
 	outbounds := session.OutboundsFromContext(ctx)
+	if len(outbounds) == 0 {
+		return errNoTarget
+	}
 	ob := outbounds[len(outbounds)-1]
 	if !ob.Target.IsValid() {
 		return errNoTarget
@@ -171,7 +175,7 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 	}
 	responseDone := func() error {
 		defer timer.SetTimeout(sessionPolicy.Timeouts.UplinkOnly)
-		return buf.Copy(buf.NewReader(conn), link.Writer, buf.UpdateActivity(timer))
+		return buf.Copy(newChunkReader(conn), link.Writer, buf.UpdateActivity(timer))
 	}
 	if newCtx != nil {
 		ctx = newCtx
@@ -182,6 +186,55 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 		return xerrors.New("connection ends").Base(err)
 	}
 	return nil
+}
+
+const (
+	// chunkStart is the size of the first read of a stream: an idle stream holds no more than xray's own buffer.
+	chunkStart = buf.Size
+	// chunkMax is the largest read. Every Read of a cronet stream is a mutex, a semaphore, a call into the native
+	// library and a round trip through a channel, so a download in 8 KiB reads (what buf.NewReader makes) spends
+	// more time on that than on the data; 32 KiB cuts it by four.
+	chunkMax = 32 << 10
+)
+
+// chunkReader reads the stream in big pieces and hands them on as xray buffers.
+//
+// The read buffer starts small and doubles each time a read fills it, up to chunkMax, so a stream that carries a
+// download gets the big reads and one that carries a few small answers never holds more than chunkStart. The data is
+// copied once, out of the read buffer into pooled xray buffers (buf.Size each), which the writer owns and releases.
+// There is one read per ReadMultiBuffer call, so the writer's pace is still the reader's: nothing is read ahead.
+type chunkReader struct {
+	conn net.Conn
+	tmp  []byte
+	err  error // an error that came with data, returned after it
+}
+
+func newChunkReader(conn net.Conn) *chunkReader { return &chunkReader{conn: conn} }
+
+// ReadMultiBuffer implements buf.Reader.
+func (r *chunkReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
+	if r.err != nil {
+		return nil, r.err
+	}
+	if r.tmp == nil {
+		r.tmp = make([]byte, chunkStart)
+	}
+	n, err := r.conn.Read(r.tmp)
+	var mb buf.MultiBuffer
+	if n > 0 {
+		mb = buf.MergeBytes(nil, r.tmp[:n])
+		if n == len(r.tmp) && len(r.tmp) < chunkMax {
+			r.tmp = make([]byte, min(2*len(r.tmp), chunkMax))
+		}
+	}
+	if err != nil {
+		if len(mb) > 0 {
+			r.err = err
+			return mb, nil
+		}
+		return nil, err
+	}
+	return mb, nil
 }
 
 // socksaddr is the target in the form cronet takes: a name stays a name (the server resolves it).

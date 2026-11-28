@@ -5,6 +5,8 @@ package naive
 
 import (
 	"encoding/json"
+	"fmt"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -99,7 +101,6 @@ func TestSettingsBuildValidation(t *testing.T) {
 		{"user without pass", `{"address": "naive.example.com", "port": 443, "user": "u"}`, "user"},
 		{"pass without user", `{"address": "naive.example.com", "port": 443, "pass": "p"}`, "user"},
 		{"concurrency negative", `{"address": "naive.example.com", "port": 443, "insecureConcurrency": -1}`, "insecureConcurrency"},
-		{"concurrency too big", `{"address": "naive.example.com", "port": 443, "insecureConcurrency": 65}`, "insecureConcurrency"},
 		{"empty header name", `{"address": "naive.example.com", "port": 443, "headers": {"": "v"}}`, "header"},
 		{"header name with colon", `{"address": "naive.example.com", "port": 443, "headers": {"A:B": "v"}}`, "header"},
 		{"header value with newline", `{"address": "naive.example.com", "port": 443, "headers": {"X": "a\r\nInjected: 1"}}`, "header"},
@@ -118,10 +119,18 @@ func TestSettingsBuildValidation(t *testing.T) {
 }
 
 func TestSettingsBuildAcceptsConcurrencyBounds(t *testing.T) {
-	for _, n := range []string{"0", "1", "64"} {
-		if _, err := buildOutbound(t, `{"address": "naive.example.com", "port": 443, "insecureConcurrency": `+n+`}`); err != nil {
-			t.Fatalf("insecureConcurrency %s: %v", n, err)
+	limit := maxInsecureConcurrency(runtime.GOOS)
+	for _, tc := range []struct{ in, want int }{{0, 0}, {1, 1}, {limit, limit}, {limit + 1, limit}, {64, limit}, {1000, limit}} {
+		cfg, err := buildOutbound(t, fmt.Sprintf(`{"address": "naive.example.com", "port": 443, "insecureConcurrency": %d}`, tc.in))
+		if err != nil {
+			t.Fatalf("insecureConcurrency %d: %v", tc.in, err)
 		}
+		if got := int(cfg.GetInsecureConcurrency()); got != tc.want {
+			t.Fatalf("insecureConcurrency %d built as %d, want %d", tc.in, got, tc.want)
+		}
+	}
+	if maxInsecureConcurrency("android") > 8 {
+		t.Fatal("a phone may start more than 8 Chromium engines per outbound")
 	}
 }
 
