@@ -167,6 +167,11 @@ func (c *CoreController) beginStart() (uint64, error) {
 	c.queueStateLocked(stateStarting, "")
 	c.mu.Unlock()
 	c.deliverStates()
+	// NaiveProxy engines stay warm across a restart, and their HTTP/2 and QUIC sessions are bound to the
+	// network of the session before. A new session usually means a new network (the host restarts the core
+	// when it changes), so those sessions are dropped and the first streams open fresh ones instead of
+	// stalling on a dead socket until Chromium gives up on it. The engines themselves stay up.
+	closeNaiveConnections()
 	return myGen, nil
 }
 
@@ -302,19 +307,30 @@ func (c *CoreController) runStart(myGen uint64, load func() (*core.Config, error
 	c.ownsAwg = ownsAwg
 	c.ownsHev = ownsHev
 	c.isRunning.Store(true)
-	c.queueStateLocked(stateRunning, "")
+	// The host callback hears Startup in the order of the transitions: a stop right after this one
+	// (the hev watcher, say) must not deliver its Shutdown first.
+	c.queueStateThenLocked(stateRunning, "", c.callbackStartup)
 	c.mu.Unlock()
 	c.deliverStates()
 	if ownsHev {
 		go c.watchHev(myGen, hevTun, hevWatchInterval)
 	}
 
+	return nil
+}
+
+func (c *CoreController) callbackStartup() {
 	if c.callback != nil {
 		c.callback.Startup()
 		c.callback.OnEmitStatus(0, "Started successfully, running")
 	}
+}
 
-	return nil
+func (c *CoreController) callbackShutdown() {
+	if c.callback != nil {
+		c.callback.Shutdown()
+		c.callback.OnEmitStatus(0, "Core stopped")
+	}
 }
 
 // superseded reports whether a ForceStop (or a newer start) replaced start attempt gen.
@@ -400,20 +416,27 @@ func (c *CoreController) stopWithinReason(d time.Duration, reason string) error 
 	c.mu.Unlock()
 	c.deliverStates()
 
-	// Reverse of the start order: HEV TUN, then Xray, then AmneziaWG, each bounded by d.
+	// Reverse of the start order: HEV TUN, then Xray, then AmneziaWG. They share the one budget d (each
+	// gets what the ones before left, and at least minStopStage), so a stop that hangs everywhere still
+	// returns in about d, not in three times d: hosts give the stop a deadline of their own (Android's
+	// service stop, say).
+	deadline := time.Now().Add(d)
+	floor := min(minStopStage, d/4)
+	left := func() time.Duration { return max(time.Until(deadline), floor) }
 	var hevErr error
 	if ownsHev {
-		hevErr = stopHevBounded(c, gen, d, op.Force())
+		hevErr = stopHevBounded(c, gen, left(), op.Force())
 	}
-	closeErr, timedOut := lifecycle.RunBounded(inst.Close, d, op.Force())
+	closeBudget := left()
+	closeErr, timedOut := lifecycle.RunBounded(inst.Close, closeBudget, op.Force())
 	var awgErr error
 	if ownsAwg {
-		awgErr = stopAnyAmneziaWg(d.Milliseconds())
+		awgErr = stopAnyAmneziaWg(left().Milliseconds())
 	}
 
 	stopErr := closeErr
 	if timedOut {
-		stopErr = fmt.Errorf("%w: xray instance did not close within %v", ErrStopTimedOut, d)
+		stopErr = fmt.Errorf("%w: xray instance did not close within %v", ErrStopTimedOut, closeBudget)
 	}
 	stopErr = errors.Join(hevErr, stopErr, awgErr)
 	detail := reason
@@ -439,22 +462,21 @@ func (c *CoreController) stopWithinReason(d time.Duration, reason string) error 
 	// start can only begin after it, so its own descriptor is never cleared here.
 	clearTunFdEnv()
 	c.state = stateIdle
-	c.queueStateLocked(stateIdle, detail)
+	c.queueStateThenLocked(stateIdle, detail, c.callbackShutdown)
 	c.mu.Unlock()
 	if hook := testHookAfterStopUnlock.Load(); hook != nil {
 		(*hook)()
 	}
 	op.Finish(stopErr)
 	c.deliverStates()
-
-	if c.callback != nil {
-		c.callback.Shutdown()
-		c.callback.OnEmitStatus(0, "Core stopped")
-	}
 	go releaseMemory()
 
 	return stopErr
 }
+
+// minStopStage is the least time one stage of a stop gets when the stages before it used up the budget
+// (a quarter of the budget when that is less).
+const minStopStage = 200 * time.Millisecond
 
 // ForceStop is the emergency stop. It never waits on a hung start or stop and works in every
 // state: a running instance gets a short deadline, a start in flight is aborted (its StartLoop

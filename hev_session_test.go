@@ -797,10 +797,89 @@ func TestForceStopWhileHevStartIsHeldEndsTheStartAndLeavesNothingRunning(t *test
 	}
 	close(hev.startGate) // the prompt is answered late: hev must not stay up
 	deadline = time.Now().Add(3 * time.Second)
-	for hev.Running() {
+	for hev.Running() || hev.log.count("hev.stop") == 0 {
 		if time.Now().After(deadline) {
 			t.Fatal("a hev that came up after the abort was left running")
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
+	waitHevStopGateFree(t) // the late stop finishes in the background; the next test must not meet it
 }
+
+func waitHevStopGateFree(t *testing.T) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for !hevStopGate.TryLock() {
+		if time.Now().After(deadline) {
+			t.Fatal("a HEV TUN stop is still running")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	hevStopGate.Unlock()
+}
+
+type hangingCore struct{ release chan struct{} }
+
+func (h *hangingCore) Close() error { <-h.release; return nil }
+
+// HEV TUN and Xray both hanging on stop: the stages share the one budget, so StopLoopWithTimeout(d)
+// returns in about d, not in d per stage.
+func TestStopStagesShareOneBudget(t *testing.T) {
+	hev := &fakeHev{stopRelease: make(chan struct{}), stopEntered: make(chan struct{}, 2)}
+	installOrderedFakes(t, hev)
+	xray := &hangingCore{release: make(chan struct{})}
+	createCoreInstance = func(*core.Config) (coreInstance, error) { return xray, nil }
+	c := NewCoreController(nil)
+	if err := c.StartSession(hevPlan(t, reserveLocalPort(t), false), 0); err != nil {
+		t.Fatal(err)
+	}
+	const d = 400 * time.Millisecond
+	began := time.Now()
+	err := c.StopLoopWithTimeout(d.Milliseconds())
+	took := time.Since(began)
+	if !errors.Is(err, ErrStopTimedOut) {
+		t.Fatalf("err = %v, want ErrStopTimedOut", err)
+	}
+	if took > d+d/4+150*time.Millisecond {
+		t.Fatalf("stop took %v with a budget of %v", took, d)
+	}
+	close(hev.stopRelease)
+	close(xray.release)
+	waitAbandonedZero(t)
+}
+
+// The host callback hears Startup and Shutdown in the order of the transitions, after the listener.
+func TestStartupAndShutdownFollowTheirTransitions(t *testing.T) {
+	installOrderedFakes(t, &fakeHev{})
+	cb := &orderCallback{}
+	c := NewCoreController(cb)
+	l := &recordingListener{onCall: func(state int) { cb.add(fmt.Sprintf("state %d", state)) }}
+	c.SetStateListener(l)
+	if err := c.StartSession(buildPlan(t, 0, false), 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.StopLoop(); err != nil {
+		t.Fatal(err)
+	}
+	got := strings.Join(cb.calls(), ", ")
+	want := fmt.Sprintf("state %d, state %d, startup, state %d, state %d, shutdown",
+		SessionStarting, SessionRunning, SessionStopping, SessionIdle)
+	if got != want {
+		t.Fatalf("calls = %s\nwant    %s", got, want)
+	}
+}
+
+type orderCallback struct {
+	mu  sync.Mutex
+	log []string
+}
+
+func (o *orderCallback) add(s string) { o.mu.Lock(); o.log = append(o.log, s); o.mu.Unlock() }
+func (o *orderCallback) calls() []string {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return append([]string(nil), o.log...)
+}
+func (o *orderCallback) Startup() int64                   { o.add("startup"); return 0 }
+func (o *orderCallback) Shutdown() int64                  { o.add("shutdown"); return 0 }
+func (o *orderCallback) OnEmitStatus(int64, string) int64 { return 0 }

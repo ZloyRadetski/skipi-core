@@ -777,3 +777,39 @@ func TestMeasureOutboundDelaysReportsEveryTag(t *testing.T) {
 		t.Fatal("a blank config must be rejected")
 	}
 }
+
+// Destroying a controller whose start is still in flight (the macOS prompt, a hung Xray) aborts that start
+// and leaves the lease with it until it returns, so no second controller starts beside an instance that is
+// still coming up.
+func TestDestroyDuringStartKeepsTheLeaseUntilTheStartReturns(t *testing.T) {
+	runtime := initializedRuntime(t)
+	handle := runtime.CreateController()
+	other := runtime.CreateController()
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	origLoop := startLoop
+	startLoop = func(*skipicore.CoreController, string, int64) error {
+		close(entered)
+		<-release
+		return errors.New("aborted")
+	}
+	t.Cleanup(func() { startLoop = origLoop })
+
+	startErr := make(chan error, 1)
+	go func() { startErr <- runtime.Start(handle, testXrayConfig(t), 0) }()
+	<-entered
+
+	if err := runtime.DestroyController(handle); err != nil && !errors.Is(err, skipicore.ErrStopTimedOut) {
+		t.Fatalf("destroy during start: %v", err)
+	}
+	if err := runtime.Start(other, testXrayConfig(t), 0); !errors.Is(err, ErrAnotherControllerActive) {
+		t.Fatalf("a second controller started while the destroyed one's start was in flight: %v", err)
+	}
+	close(release)
+	if err := <-startErr; err == nil {
+		t.Fatal("the aborted start must fail")
+	}
+	if runtime.ActiveHandle() != 0 {
+		t.Fatalf("the lease was not freed after the start returned, active = %d", runtime.ActiveHandle())
+	}
+}

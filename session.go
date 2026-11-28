@@ -56,13 +56,21 @@ func (c *CoreController) State() int {
 type queuedState struct {
 	state  lifecycleState
 	detail string
+	// then, when set, runs right after the listener heard this transition (the host callback's
+	// Startup or Shutdown), so those calls keep the order of the transitions too.
+	then func()
 }
 
 // queueStateLocked records a transition for the listener. Callers hold c.mu and made the
 // transition in the same critical section, so the queue has the order the transitions had.
 func (c *CoreController) queueStateLocked(s lifecycleState, detail string) {
+	c.queueStateThenLocked(s, detail, nil)
+}
+
+// queueStateThenLocked is queueStateLocked with then run after the listener heard the transition.
+func (c *CoreController) queueStateThenLocked(s lifecycleState, detail string, then func()) {
 	c.eventsMu.Lock()
-	c.events = append(c.events, queuedState{state: s, detail: detail})
+	c.events = append(c.events, queuedState{state: s, detail: detail, then: then})
 	c.eventsMu.Unlock()
 }
 
@@ -81,10 +89,18 @@ func (c *CoreController) deliverStates() {
 		c.events = c.events[1:]
 		c.eventsMu.Unlock()
 		c.notifyState(e.state, e.detail)
+		if e.then != nil {
+			runRecovered(e.then)
+		}
 		c.eventsMu.Lock()
 	}
 	c.delivering = false
 	c.eventsMu.Unlock()
+}
+
+func runRecovered(fn func()) {
+	defer func() { _ = recover() }()
+	fn()
 }
 
 // notifyState tells the listener about one transition; deliverStates calls it in order.
@@ -252,6 +268,9 @@ func (c *CoreController) StartSession(planJSON string, tunFd int64) error {
 // unless ForceStop did that.
 func (c *CoreController) startSessionAwg(gen uint64, cfg *sessionPlanAwg, stopOwnAwg func()) (*AmneziaWgRunner, error) {
 	if err := startAmneziaWgFn(cfg.Config, cfg.SocksPort); err != nil {
+		// Stop first (the early hev), so the controller is idle only once nothing of this start runs:
+		// a host that reconnects on Idle would otherwise meet the old hev still coming up.
+		stopOwnAwg()
 		c.failStart(gen, err.Error())
 		return nil, err
 	}

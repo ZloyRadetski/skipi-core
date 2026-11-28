@@ -182,3 +182,21 @@ func TestStartLoopFailureReleasesListenersAndTunFdEnv(t *testing.T) {
 		t.Fatalf("failed start must not leave %s set, got %q", v2rayTunFdKey, got)
 	}
 }
+
+// A new start drops the connections of the warm NaiveProxy engines: they were made on the network of the
+// session before.
+func TestStartDropsWarmNaiveConnections(t *testing.T) {
+	calls := 0
+	prev := closeNaiveConnections
+	closeNaiveConnections = func() { calls++ }
+	t.Cleanup(func() { closeNaiveConnections = prev })
+	c := NewCoreController(nil)
+	gen, err := c.beginStart()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.failStart(gen, "test")
+	if calls != 1 {
+		t.Fatalf("connections dropped %d times, want 1", calls)
+	}
+}

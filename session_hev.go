@@ -116,30 +116,60 @@ type sessionPlanHev struct {
 // hevOwner is the start attempt (controller and generation) that started the HEV TUN now running.
 // HEV TUN is a process singleton: a start that ForceStop aborted cleans up after itself late,
 // and by then a newer session may run its own hev, which that cleanup must leave alone.
+//
+// While the owner's Start is still in flight (starting), a stop cannot reach that hev yet: the targets'
+// Stop is a no-op until Start returns. Such a stop leaves the owner in place and sets stopAfterStart, the
+// start stops hev as soon as Start returns, and no other attempt can claim HEV TUN until then.
 var hevOwner struct {
 	sync.Mutex
-	c   *CoreController
-	gen uint64
+	c              *CoreController
+	gen            uint64
+	starting       bool
+	stopAfterStart bool
 }
 
 // Remains locked until the native stop actually returns, even after its caller times out.
 var hevStopGate sync.Mutex
 
 func claimHev(c *CoreController, gen uint64) bool {
+	return claimHevFor(c, gen, false)
+}
+
+// claimHevFor claims HEV TUN for start attempt gen; starting marks its Start as in flight (see hevOwner).
+// It fails while a stop runs or while another attempt's Start is still in flight.
+func claimHevFor(c *CoreController, gen uint64, starting bool) bool {
 	if !hevStopGate.TryLock() {
 		return false
 	}
 	defer hevStopGate.Unlock()
 	hevOwner.Lock()
+	defer hevOwner.Unlock()
+	if hevOwner.starting {
+		return false
+	}
 	hevOwner.c, hevOwner.gen = c, gen
-	hevOwner.Unlock()
+	hevOwner.starting, hevOwner.stopAfterStart = starting, false
 	return true
+}
+
+// endHevStart records that start attempt gen's Start returned and reports whether a stop asked for
+// meanwhile is still owed.
+func endHevStart(c *CoreController, gen uint64) (stopOwed bool) {
+	hevOwner.Lock()
+	defer hevOwner.Unlock()
+	if hevOwner.c != c || hevOwner.gen != gen {
+		return false
+	}
+	stopOwed = hevOwner.stopAfterStart
+	hevOwner.starting, hevOwner.stopAfterStart = false, false
+	return stopOwed
 }
 
 // releaseHevOwner forgets the owner after a stop that stopped HEV TUN whoever started it.
 func releaseHevOwner() {
 	hevOwner.Lock()
 	hevOwner.c, hevOwner.gen = nil, 0
+	hevOwner.starting, hevOwner.stopAfterStart = false, false
 	hevOwner.Unlock()
 }
 
@@ -174,6 +204,13 @@ func stopHevGuarded(d time.Duration, cancel <-chan struct{}, tun hevTunnel, c *C
 		owned := hevOwner.c == c && hevOwner.gen == gen
 		if allowUnowned && hevOwner.c == nil {
 			owned = true
+		}
+		if owned && hevOwner.starting {
+			// Start has not returned: stopping now would do nothing and forget the owner, leaving the
+			// hev that Start brings up running. The start stops it instead (hevStart.run).
+			hevOwner.stopAfterStart = true
+			hevOwner.Unlock()
+			return nil
 		}
 		hevOwner.Unlock()
 		if !owned {
@@ -223,7 +260,7 @@ func (c *CoreController) beginSessionHev(gen uint64, cfg *sessionPlanHev) *hevSt
 		close(h.done)
 		return h
 	}
-	if !claimHev(c, gen) {
+	if !claimHevFor(c, gen, true) {
 		c.mu.Unlock()
 		h.err = errors.New("HEV TUN is busy stopping the previous session")
 		close(h.done)
@@ -240,29 +277,41 @@ func (h *hevStart) run() {
 	cancelled := h.cancelled
 	h.mu.Unlock()
 	if cancelled {
+		endHevStart(h.c, h.gen)
 		h.err = errStartAborted
 		return
 	}
 	opts := hevtun.Options{TunFd: h.cfg.TunFd, RunDirectory: h.cfg.RunDirectory, MacInterface: h.cfg.MacInterface}
 	h.err = h.tun.Start(h.cfg.ConfigYAML, opts)
+	stopOwed := endHevStart(h.c, h.gen)
 	if h.err != nil {
 		return
 	}
 	h.mu.Lock()
 	cancelled = h.cancelled
 	h.mu.Unlock()
-	if cancelled {
-		// The session was abandoned while hev came up (a late answer to the macOS prompt, say).
+	if cancelled || stopOwed || h.c.superseded(h.gen) {
+		// The session was stopped or abandoned while hev came up (a late answer to the macOS prompt, say).
 		stopHevUnlessOwnedByOther(h.c, h.gen, h.tun, defaultStopTimeout)
 	}
 }
 
-// cancel ends the start: hev is stopped now, or as soon as its Start returns.
+// cancel ends the start: hev is stopped now, or as soon as its Start returns. While the attempt is still
+// current it waits (bounded) for a Start in flight, so the caller reports the session idle once hev is gone
+// and a quick reconnect finds HEV TUN free. An attempt that ForceStop superseded is idle already and its
+// caller must not wait: the start stops hev on its own.
 func (h *hevStart) cancel() {
 	h.mu.Lock()
 	h.cancelled = true
 	h.mu.Unlock()
 	_ = stopHevIfOwned(h.c, h.gen, defaultStopTimeout)
+	if h.c.superseded(h.gen) {
+		return
+	}
+	select {
+	case <-h.done:
+	case <-time.After(defaultStopTimeout):
+	}
 }
 
 // await joins the start and then waits for hev to be ready. On any failure it stops hev again before

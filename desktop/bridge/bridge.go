@@ -162,7 +162,11 @@ func (r *Runtime) DestroyController(handle Handle) error {
 	}
 	delete(r.controllers, handle)
 	running := controller.IsRunning()
-	if !running {
+	// A start in flight is not running yet, but it holds the lease and will bring an instance up: the
+	// lease must stay with it (startWithLease gives it up when the start returns), and the start is
+	// aborted, or its instance would run on with no handle left to stop it.
+	starting := r.starting[handle]
+	if !running && !starting {
 		if r.active == handle {
 			r.active = 0
 		}
@@ -170,6 +174,14 @@ func (r *Runtime) DestroyController(handle Handle) error {
 	}
 	r.mu.Unlock()
 	coreProcessState.Unlock()
+	if starting {
+		stopErr := controller.ForceStop()
+		r.releaseActive(handle)
+		if stopErr != nil {
+			return fmt.Errorf("abort the start of SKIPI Core desktop controller %d during destroy: %w", handle, stopErr)
+		}
+		return nil
+	}
 	if !running {
 		return nil
 	}

@@ -5,4 +5,7 @@ package skipicore
 
 // The NaiveProxy outbound registers itself with Xray when its package is linked, so both gomobile (this package)
 // and the desktop library (which imports it) carry it.
-import _ "github.com/ZloyRadetski/skipi-core/internal/naive"
+import "github.com/ZloyRadetski/skipi-core/internal/naive"
+
+// closeNaiveConnections is naive.CloseAllConnections; tests replace it.
+var closeNaiveConnections = naive.CloseAllConnections

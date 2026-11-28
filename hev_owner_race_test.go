@@ -96,3 +96,86 @@ func TestSupersededStartCannotClaimNewOwnersHev(t *testing.T) {
 		t.Fatal("old start displaced the new HEV owner")
 	}
 }
+
+// A stop that lands while hev's Start is still in flight cannot reach that hev yet. It must not forget the
+// owner (a newer session would claim HEV TUN and the old hev would stay up): the start stops hev once Start
+// returns, and nobody else claims HEV TUN until then.
+func TestStopDuringHevStartIsOwedAndBlocksNewClaims(t *testing.T) {
+	hev := &fakeHev{log: &callLog{}, startGate: make(chan struct{})}
+	previous := hevTun
+	hevTun = hev
+	t.Cleanup(func() { hevTun = previous; releaseHevOwner() })
+	c := NewCoreController(nil)
+	c.state, c.gen = stateStarting, 1
+	h := c.beginSessionHev(1, &sessionPlanHev{ConfigYAML: "test", TunFd: 42})
+	for hev.log.count("hev.start") == 0 {
+		time.Sleep(time.Millisecond)
+	}
+
+	if err := stopHevBounded(c, 1, time.Second, nil); err != nil {
+		t.Fatalf("stop during start = %v", err)
+	}
+	if claimHev(NewCoreController(nil), 1) {
+		t.Fatal("another session claimed HEV TUN while the old Start was in flight")
+	}
+
+	close(hev.startGate)
+	<-h.done
+	if hev.Running() {
+		t.Fatal("the hev that came up after the stop was left running")
+	}
+	if !claimHev(NewCoreController(nil), 1) {
+		t.Fatal("HEV TUN stayed claimed after the owed stop")
+	}
+}
+
+// AmneziaWG failing to start while hev is still coming up: the session reports Idle only once that hev is
+// down, so a host that reconnects on Idle finds HEV TUN free.
+func TestAwgStartFailureStopsTheEarlyHevBeforeIdle(t *testing.T) {
+	hev := &fakeHev{startGate: make(chan struct{})}
+	installOrderedFakes(t, hev)
+	startAmneziaWgFn = func(string, int) error {
+		for hev.log.count("hev.start") == 0 { // fail once hev's Start is under way
+			time.Sleep(time.Millisecond)
+		}
+		return errors.New("awg refused")
+	}
+	c := NewCoreController(nil)
+	l := &recordingListener{}
+	c.SetStateListener(l)
+
+	startErr := make(chan error, 1)
+	go func() { startErr <- c.StartSession(hevPlan(t, reserveLocalPort(t), true), 0) }()
+	deadline := time.Now().Add(3 * time.Second)
+	for hev.log.count("hev.start") == 0 {
+		select {
+		case err := <-startErr:
+			t.Fatalf("StartSession returned (%v) before hev's Start began", err)
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("hev start never began")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	select {
+	case err := <-startErr:
+		t.Fatalf("StartSession returned (%v) while hev's Start was in flight", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	if c.State() == SessionIdle {
+		t.Fatal("the session went idle while its hev was still coming up")
+	}
+	close(hev.startGate)
+	select {
+	case err := <-startErr:
+		if err == nil || !strings.Contains(err.Error(), "awg refused") {
+			t.Fatalf("err = %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("StartSession did not return after hev's Start did")
+	}
+	if hev.Running() || c.State() != SessionIdle {
+		t.Fatalf("hev running = %v, state = %d", hev.Running(), c.State())
+	}
+}
