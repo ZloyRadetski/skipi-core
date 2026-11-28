@@ -4,12 +4,13 @@
 // Command xrayoverlay prepares the patched xray-core SKIPI Core is built with and prints the path
 // of a go.mod variant (go build -modfile) that points the xray-core module at it.
 //
-// xray-core is not forked or committed: patches/xray-geodata holds new files (_add/) and unified
-// diffs of existing ones (modify/). This tool copies the pristine module of the version pinned in
-// go.mod to build/xray-overlay/xray-core, adds the new files and applies the diffs strictly (every
-// context and removed line must match, only the line offset may move), so a new xray-core that
-// changes a patched place fails the build instead of being patched wrongly. go.mod and go.sum stay
-// untouched. See patches/xray-geodata/README.md.
+// xray-core is not forked or committed: every directory under patches/ is a patch set that holds new
+// files (_add/) and unified diffs of existing ones (modify/). This tool copies the pristine module of
+// the version pinned in go.mod to build/xray-overlay/xray-core, adds the new files of all sets and
+// applies the diffs strictly (every context and removed line must match, only the line offset may
+// move), so a new xray-core that changes a patched place fails the build instead of being patched
+// wrongly. go.mod and go.sum stay untouched. See patches/xray-geodata/README.md and
+// patches/xray-naive/README.md.
 //
 //	GOFLAGS="-modfile=$(go run ./tools/xrayoverlay)" go build ./...
 package main
@@ -32,7 +33,7 @@ import (
 const xrayModule = "github.com/xtls/xray-core"
 
 func main() {
-	patchesDir := flag.String("patches", filepath.Join("patches", "xray-geodata"), "directory with _add/ and modify/")
+	patchesDir := flag.String("patches", "patches", "directory whose subdirectories are the patch sets (each with _add/ and/or modify/)")
 	outDir := flag.String("out", filepath.Join("build", "xray-overlay"), "directory for the patched xray-core and the go.mod that uses it")
 	flag.Parse()
 	path, err := run(*patchesDir, *outDir)
@@ -48,16 +49,18 @@ func run(patchesDir, outDir string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	adds, err := listFiles(filepath.Join(patchesDir, "_add"), "")
+	sets, err := loadSets(patchesDir)
 	if err != nil {
 		return "", err
 	}
-	mods, err := listFiles(filepath.Join(patchesDir, "modify"), ".patch")
+	// go.mod of the main module plus a replace; go.sum next to it (go build -modfile reads <name>.sum).
+	gomod, err := os.ReadFile("go.mod")
 	if err != nil {
 		return "", err
 	}
-	if len(adds)+len(mods) == 0 {
-		return "", fmt.Errorf("no patches found in %s", patchesDir)
+	gosum, err := os.ReadFile("go.sum")
+	if err != nil {
+		return "", err
 	}
 
 	outDir, err = filepath.Abs(outDir)
@@ -65,7 +68,7 @@ func run(patchesDir, outDir string) (string, error) {
 		return "", err
 	}
 	modfilePath := filepath.Join(outDir, "go.mod")
-	stamp, err := stampOf(version, moduleDir, patchesDir, adds, mods)
+	stamp, err := stampOf(version, moduleDir, sets, gomod, gosum)
 	if err != nil {
 		return "", err
 	}
@@ -83,45 +86,38 @@ func run(patchesDir, outDir string) (string, error) {
 	if err := copyTree(moduleDir, patchedDir); err != nil {
 		return "", err
 	}
-	for _, rel := range adds {
-		data, err := os.ReadFile(filepath.Join(patchesDir, "_add", rel))
-		if err != nil {
-			return "", err
+	for _, set := range sets {
+		for _, rel := range set.adds {
+			data, err := os.ReadFile(filepath.Join(set.dir, "_add", rel))
+			if err != nil {
+				return "", err
+			}
+			if err := writeFile(filepath.Join(patchedDir, rel), data); err != nil {
+				return "", err
+			}
 		}
-		if err := writeFile(filepath.Join(patchedDir, rel), data); err != nil {
-			return "", err
-		}
-	}
-	for _, rel := range mods {
-		target := filepath.Join(patchedDir, strings.TrimSuffix(rel, ".patch"))
-		orig, err := os.ReadFile(target)
-		if err != nil {
-			return "", fmt.Errorf("%s: patched file is missing from xray-core %s: %w", rel, version, err)
-		}
-		diff, err := os.ReadFile(filepath.Join(patchesDir, "modify", rel))
-		if err != nil {
-			return "", err
-		}
-		patched, err := applyUnified(string(orig), string(diff))
-		if err != nil {
-			return "", fmt.Errorf("%s does not apply to xray-core %s: %w\n"+
-				"The patched place changed upstream: redo the patch against the new file (patches/xray-geodata/README.md)",
-				rel, version, err)
-		}
-		if err := writeFile(target, []byte(patched)); err != nil {
-			return "", err
+		for _, rel := range set.mods {
+			target := filepath.Join(patchedDir, strings.TrimSuffix(rel, ".patch"))
+			orig, err := os.ReadFile(target)
+			if err != nil {
+				return "", fmt.Errorf("%s/%s: patched file is missing from xray-core %s: %w", set.name, rel, version, err)
+			}
+			diff, err := os.ReadFile(filepath.Join(set.dir, "modify", rel))
+			if err != nil {
+				return "", err
+			}
+			patched, err := applyUnified(string(orig), string(diff))
+			if err != nil {
+				return "", fmt.Errorf("%s/%s does not apply to xray-core %s: %w\n"+
+					"The patched place changed upstream: redo the patch against the new file (patches/%s/README.md)",
+					set.name, rel, version, err, set.name)
+			}
+			if err := writeFile(target, []byte(patched)); err != nil {
+				return "", err
+			}
 		}
 	}
 
-	// go.mod of the main module plus a replace; go.sum next to it (go build -modfile reads <name>.sum).
-	gomod, err := os.ReadFile("go.mod")
-	if err != nil {
-		return "", err
-	}
-	gosum, err := os.ReadFile("go.sum")
-	if err != nil {
-		return "", err
-	}
 	replace := fmt.Sprintf("\nreplace %s => %s\n", xrayModule, strconv.Quote(filepath.ToSlash(patchedDir)))
 	if err := os.WriteFile(modfilePath, append(gomod, replace...), 0o644); err != nil {
 		return "", err
@@ -172,7 +168,59 @@ func xrayModuleInfo() (version, dir string, err error) {
 	return strings.TrimSpace(lines[0]), strings.TrimSpace(lines[1]), nil
 }
 
-// listFiles returns the slash-free relative paths of the files under dir with the given suffix.
+// patchSet is one directory under patches/: new files (_add/) and diffs of existing ones (modify/).
+type patchSet struct {
+	name string
+	dir  string
+	adds []string // relative to _add/
+	mods []string // relative to modify/, with the .patch suffix
+}
+
+// loadSets reads every patch set under root, in name order. A directory without _add/ and modify/ is
+// not a set. Two sets may not touch the same xray-core file: the order of patches would decide the result.
+func loadSets(root string) ([]patchSet, error) {
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return nil, err
+	}
+	var sets []patchSet
+	owner := map[string]string{} // xray-core path -> set name
+	claim := func(set, rel string) error {
+		rel = filepath.ToSlash(strings.TrimSuffix(rel, ".patch"))
+		if prev, taken := owner[rel]; taken {
+			return fmt.Errorf("patch sets %s and %s both change %s", prev, set, rel)
+		}
+		owner[rel] = set
+		return nil
+	}
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		set := patchSet{name: e.Name(), dir: filepath.Join(root, e.Name())}
+		if set.adds, err = listFiles(filepath.Join(set.dir, "_add"), ""); err != nil {
+			return nil, err
+		}
+		if set.mods, err = listFiles(filepath.Join(set.dir, "modify"), ".patch"); err != nil {
+			return nil, err
+		}
+		if len(set.adds)+len(set.mods) == 0 {
+			continue
+		}
+		for _, rel := range append(append([]string(nil), set.adds...), set.mods...) {
+			if err := claim(set.name, rel); err != nil {
+				return nil, err
+			}
+		}
+		sets = append(sets, set)
+	}
+	if len(sets) == 0 {
+		return nil, fmt.Errorf("no patch sets found in %s", root)
+	}
+	return sets, nil
+}
+
+// listFiles returns the relative paths of the files under dir with the given suffix; a missing dir has none.
 func listFiles(dir, suffix string) ([]string, error) {
 	var out []string
 	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
@@ -189,6 +237,9 @@ func listFiles(dir, suffix string) ([]string, error) {
 		out = append(out, rel)
 		return nil
 	})
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -196,31 +247,39 @@ func listFiles(dir, suffix string) ([]string, error) {
 	return out, nil
 }
 
-// stampOf identifies the inputs of an overlay: the xray version, the patches and the pristine files
-// they touch, so an edited patch or a bumped xray-core regenerates it.
-func stampOf(version, moduleDir, patchesDir string, adds, mods []string) (string, error) {
+// stampOf identifies the inputs of an overlay: the xray version, the patch sets and the pristine files
+// they touch, and the go.mod and go.sum its go.mod is copied from, so an edited patch, a bumped xray-core
+// or a new dependency regenerates it.
+func stampOf(version, moduleDir string, sets []patchSet, goMod, goSum []byte) (string, error) {
 	h := sha256.New()
-	fmt.Fprintln(h, "xrayoverlay v1", version, moduleDir)
-	for _, rel := range adds {
-		data, err := os.ReadFile(filepath.Join(patchesDir, "_add", rel))
-		if err != nil {
-			return "", err
+	fmt.Fprintln(h, "xrayoverlay v2", version, moduleDir)
+	fmt.Fprintln(h, "go.mod", len(goMod))
+	h.Write(goMod)
+	fmt.Fprintln(h, "go.sum", len(goSum))
+	h.Write(goSum)
+	for _, set := range sets {
+		fmt.Fprintln(h, "set", set.name)
+		for _, rel := range set.adds {
+			data, err := os.ReadFile(filepath.Join(set.dir, "_add", rel))
+			if err != nil {
+				return "", err
+			}
+			fmt.Fprintln(h, "add", filepath.ToSlash(rel), len(data))
+			h.Write(data)
 		}
-		fmt.Fprintln(h, "add", filepath.ToSlash(rel), len(data))
-		h.Write(data)
-	}
-	for _, rel := range mods {
-		data, err := os.ReadFile(filepath.Join(patchesDir, "modify", rel))
-		if err != nil {
-			return "", err
+		for _, rel := range set.mods {
+			data, err := os.ReadFile(filepath.Join(set.dir, "modify", rel))
+			if err != nil {
+				return "", err
+			}
+			fmt.Fprintln(h, "modify", filepath.ToSlash(rel), len(data))
+			h.Write(data)
+			orig, err := os.ReadFile(filepath.Join(moduleDir, strings.TrimSuffix(rel, ".patch")))
+			if err != nil {
+				return "", err
+			}
+			h.Write(orig)
 		}
-		fmt.Fprintln(h, "modify", filepath.ToSlash(rel), len(data))
-		h.Write(data)
-		orig, err := os.ReadFile(filepath.Join(moduleDir, strings.TrimSuffix(rel, ".patch")))
-		if err != nil {
-			return "", err
-		}
-		h.Write(orig)
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
 }

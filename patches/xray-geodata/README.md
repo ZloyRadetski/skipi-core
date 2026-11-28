@@ -31,9 +31,11 @@ the real Loyalsoldier and RunetFreedom files (a heavy rule set with ads, ru-bloc
 ## How it is built in
 
 `go run ./tools/xrayoverlay` copies xray-core of the version in `go.mod` to `build/xray-overlay/xray-core`,
-adds `_add/` files, applies the `modify/` diffs strictly (every context line must match; only line offsets
+adds the `_add/` files and applies the `modify/` diffs of **every patch set under `patches/`** (this one and
+`xray-naive`; two sets may not touch the same file), strictly (every context line must match; only line offsets
 may move), and prints the path of a `go.mod` variant that replaces xray-core with that copy. `go.mod` and
-`go.sum` are not touched. It is cached by a stamp, so it costs ~0.5 s when nothing changed.
+`go.sum` are not touched. It is cached by a stamp of the xray version, the patch files and the `go.mod` and
+`go.sum` it copies, so it costs ~0.5 s when nothing changed and follows a new dependency.
 
 ```bash
 GOFLAGS="-modfile=$(go run ./tools/xrayoverlay)" go build ./...

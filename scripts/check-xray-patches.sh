@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # Run this after every xray-core update (go get github.com/xtls/xray-core@...) and before a release.
 #
-# 1. Applies patches/xray-geodata to the xray-core version pinned in go.mod (fails if a patch no longer
-#    applies).
-# 2. Builds the Core and the desktop entry point against the patched xray-core.
+# 1. Applies every patch set under patches/ (xray-geodata, xray-naive) to the xray-core version pinned in go.mod
+#    (fails if a patch no longer applies).
+# 2. Builds the Core and the desktop entry point against the patched xray-core, with and without -tags with_purego.
 # 3. Runs xray-core's own geodata tests plus the SKIPI patch tests (compact IP sets vs netipx, streaming
 #    loader vs the upstream loader, entry index refresh) against real geoip.dat/geosite.dat.
+# 4. Runs the tests of internal/naive, which registers itself through the xray-naive patch.
 #
 # Usage: scripts/check-xray-patches.sh <dir with geoip.dat and geosite.dat>
 #   (for example the Loyalsoldier files from skipi-box/shared/bundled/geo, unpacked with xz -d)
@@ -25,10 +26,13 @@ echo "patches apply; patched xray-core: $(dirname "$MODFILE")/xray-core"
 export GOFLAGS="${GOFLAGS:+$GOFLAGS }-modfile=$MODFILE"
 
 go build . ./cmd/...
+go build -tags with_purego . ./cmd/...
 
 # xray-core's tests read ../../resources relative to the package: give them the real geo files.
 mkdir -p "$(dirname "$MODFILE")/xray-core/resources"
 cp "$GEO_DIR/geoip.dat" "$GEO_DIR/geosite.dat" "$(dirname "$MODFILE")/xray-core/resources/"
 go test github.com/xtls/xray-core/common/geodata/... github.com/xtls/xray-core/app/router/...
+go test ./internal/naive
+go test -tags with_purego ./internal/naive
 
 echo "xray patches OK. Now also run the Core's own tests: GOFLAGS=\"$GOFLAGS\" go test ."
