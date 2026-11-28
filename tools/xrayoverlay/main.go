@@ -155,17 +155,39 @@ func copyTree(src, dst string) error {
 }
 
 func xrayModuleInfo() (version, dir string, err error) {
-	cmd := exec.Command("go", "list", "-m", "-f", "{{.Version}}\n{{.Dir}}", xrayModule)
-	cmd.Env = append(os.Environ(), "GOFLAGS=-mod=mod") // the real go.mod, not the -modfile of an earlier run
-	out, err := cmd.Output()
-	if err != nil {
-		return "", "", fmt.Errorf("go list -m %s: %w", xrayModule, err)
+	return moduleInfo(func(args ...string) ([]byte, error) {
+		cmd := exec.Command("go", args...)
+		cmd.Env = append(os.Environ(), "GOFLAGS=-mod=mod") // the real go.mod, not the -modfile of an earlier run
+		cmd.Stderr = os.Stderr
+		return cmd.Output()
+	})
+}
+
+// moduleInfo is the version and module-cache directory of xray-core as go.mod pins it. A module that is not in the
+// cache yet (a fresh machine, or a CI cache that missed) has no directory, so it is downloaded first.
+func moduleInfo(goCmd func(args ...string) ([]byte, error)) (version, dir string, err error) {
+	list := func() (string, string, error) {
+		out, err := goCmd("list", "-m", "-f", "{{.Version}}\n{{.Dir}}", xrayModule)
+		if err != nil {
+			return "", "", fmt.Errorf("go list -m %s: %w", xrayModule, err)
+		}
+		// Version, then directory; the directory line is empty when the module is not downloaded yet.
+		lines := strings.Split(strings.TrimSpace(string(out))+"\n", "\n")
+		if strings.TrimSpace(lines[0]) == "" {
+			return "", "", fmt.Errorf("unexpected go list output %q", out)
+		}
+		return strings.TrimSpace(lines[0]), strings.TrimSpace(lines[1]), nil
 	}
-	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
-	if len(lines) != 2 || strings.TrimSpace(lines[1]) == "" {
-		return "", "", fmt.Errorf("unexpected go list output %q (run go mod download)", out)
+	if version, dir, err = list(); err != nil || dir != "" {
+		return version, dir, err
 	}
-	return strings.TrimSpace(lines[0]), strings.TrimSpace(lines[1]), nil
+	if _, err := goCmd("mod", "download", xrayModule); err != nil {
+		return "", "", fmt.Errorf("go mod download %s: %w", xrayModule, err)
+	}
+	if version, dir, err = list(); err == nil && dir == "" {
+		err = fmt.Errorf("%s %s is not in the module cache even after go mod download", xrayModule, version)
+	}
+	return version, dir, err
 }
 
 // patchSet is one directory under patches/: new files (_add/) and diffs of existing ones (modify/).

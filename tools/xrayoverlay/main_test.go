@@ -4,6 +4,7 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -84,5 +85,50 @@ func TestStampFollowsGoModAndEverySet(t *testing.T) {
 	write(t, filepath.Join(root, "set-a", "_add", "a.go"), "package a // changed\n")
 	if got, _ := stampOf("v1", module, sets, []byte("module x\n"), []byte("sum\n")); got == base {
 		t.Fatal("the stamp ignores an edited patch file")
+	}
+}
+
+// A fresh machine (a CI runner whose module cache missed) has not downloaded xray-core yet: go list then names
+// no directory, and the overlay downloads the module instead of failing, which builds would mask as unpatched.
+func TestModuleInfoDownloadsAModuleThatIsNotInTheCacheYet(t *testing.T) {
+	var calls []string
+	downloaded := false
+	goCmd := func(args ...string) ([]byte, error) {
+		calls = append(calls, strings.Join(args, " "))
+		switch args[0] {
+		case "list":
+			if downloaded {
+				return []byte("v1.2.3\n/cache/xray-core@v1.2.3\n"), nil
+			}
+			return []byte("v1.2.3\n\n"), nil
+		case "mod":
+			downloaded = true
+			return nil, nil
+		}
+		return nil, fmt.Errorf("unexpected go %v", args)
+	}
+	version, dir, err := moduleInfo(goCmd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if version != "v1.2.3" || dir != "/cache/xray-core@v1.2.3" {
+		t.Fatalf("got %q %q", version, dir)
+	}
+	if len(calls) != 3 || calls[1] != "mod download "+xrayModule {
+		t.Fatalf("go was run as %q", calls)
+	}
+}
+
+func TestModuleInfoUsesTheCachedModuleWithoutDownloading(t *testing.T) {
+	var calls int
+	goCmd := func(args ...string) ([]byte, error) {
+		calls++
+		return []byte("v1.2.3\n/cache/xray-core@v1.2.3\n"), nil
+	}
+	if _, _, err := moduleInfo(goCmd); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 1 {
+		t.Fatalf("go ran %d times, want 1", calls)
 	}
 }

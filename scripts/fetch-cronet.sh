@@ -91,7 +91,8 @@ undefined=()
 while read -r symbol; do undefined+=("-Wl,-u,$symbol"); done < "$work/exports.txt"
 
 # The system libraries and frameworks are the ones cronet-go links the archive with in cgo mode.
-read -r -a system_libs <<< "$(sed -n 's/^\/\/ #cgo LDFLAGS: \${SRCDIR}\/libcronet\.a //p' "$src/libcronet_cgo.go")"
+# The line is "// #cgo LDFLAGS: ${SRCDIR}/libcronet.a <libraries and frameworks>": fields 5 and on.
+read -r -a system_libs <<< "$(awk '$2 == "#cgo" && $3 == "LDFLAGS:" { for (i = 5; i <= NF; i++) printf "%s ", $i }' "$src/libcronet_cgo.go" | tr -d '\r')"
 if [ "${#system_libs[@]}" -eq 0 ]; then
   echo "cannot read the link flags of $dir/libcronet_cgo.go" >&2
   exit 1
