@@ -176,7 +176,10 @@ jobs:
           if [ "${{ matrix.goos }}" = darwin ]; then
             openssl version
             openssl x509 -in "$RUNNER_TEMP/cert/ca.pem" -noout -subject -dates
-            sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain "$RUNNER_TEMP/cert/ca.pem" || echo "::warning::keychain trust failed"
+            sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain "$RUNNER_TEMP/cert/ca.pem" || echo "::warning::system keychain trust failed"
+            security add-trusted-cert -r trustRoot -k "$HOME/Library/Keychains/login.keychain-db" "$RUNNER_TEMP/cert/ca.pem" || echo "::warning::login keychain trust failed"
+            v=$(security verify-cert -c "$RUNNER_TEMP/cert/server.pem" -p ssl -s naive.example.com 2>&1 | tr -s '[:space:]' ' ' || true)
+            echo "::notice title=${{ matrix.name }}-keychain-verify::$v"
           fi
           sed "s#CERTDIR#$certdir#g" spike/server.json > "$RUNNER_TEMP/server.json"
           chmod +x "$sb" || true
