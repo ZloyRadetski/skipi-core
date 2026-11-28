@@ -44,13 +44,25 @@ prefix is passed to `gomobile` as one argument.
 
 ### Patched xray-core
 
-The Core is built against xray-core with small patches to its geo loading (about 2.5x faster tunnel start,
-about 3x lower peak memory with heavy geo rules). They live in `patches/xray-geodata` and are applied at
+The Core is built against xray-core with small patches: one set speeds up geo loading (about 2.5x faster
+tunnel start, about 3x lower peak memory with heavy geo rules, `patches/xray-geodata`), the other adds the hook
+the NaiveProxy outbound registers itself with (`patches/xray-naive`). Every set under `patches/` is applied at
 build time by `go run ./tools/xrayoverlay`, which prints a `go.mod` variant to build with:
 `GOFLAGS="-modfile=$(go run ./tools/xrayoverlay)"`. The desktop build in skipi-box does this;
 `scripts/build-android.sh` adds the same `replace` to go.mod while it runs (gomobile cannot use
-`-modfile`) and restores go.mod afterwards. Any other build must patch too. After every xray-core update run
-`scripts/check-xray-patches.sh` (see `patches/xray-geodata/README.md`).
+`-modfile`) and restores go.mod afterwards. Any other build must patch too: `internal/naive` does not compile
+without `patches/xray-naive`. After every xray-core update run `scripts/check-xray-patches.sh` (see
+`patches/xray-geodata/README.md`).
+
+### NaiveProxy
+
+`"protocol": "naive"` is a native outbound (`internal/naive`, see `docs/ARCHITECTURE.md`) on top of cronet, the
+Chromium network stack. Android links cronet statically (NDK r28 or newer). The desktop library loads `libcronet`
+(`.dll`, `.so`, `.dylib`) from the folder of the Core library, so a desktop build needs `-tags with_purego`
+(for `go build` and for `go test`) and ships `libcronet` built from the commit pinned in `go.mod`
+(`github.com/sagernet/cronet-go`) beside the library. Without the tag the outbound still parses, and its streams fail
+with "naive: not available in this build". The end-to-end test (`internal/naive/integration_test.go`) runs against
+a local sing-box: `SKIPI_NAIVE_IT=1 SKIPI_CRONET_LIBRARY=<libcronet> SKIPI_NAIVE_SINGBOX=<sing-box> go test -tags with_purego -run Integration ./internal/naive`.
 
 ## Build (shared library for desktop)
 

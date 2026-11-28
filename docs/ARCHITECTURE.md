@@ -24,6 +24,7 @@ amneziawg_settings.go methods of AmneziaWgSettings (validation, IPC config)
 amneziawg_runner.go   AmneziaWgRunner (netstack tunnel + SOCKS listener)
 amneziawg_socks.go    the runner's SOCKS5 handlers
 process_finder_*.go   RegisterProcessFinder: Android implementation / no-op elsewhere (build tags)
+naive.go              blank import of internal/naive, so the NaiveProxy outbound is linked into both binaries
 
 internal/hevtun       HEV TUN (hev-socks5-tunnel): cgo on Android and Linux (build/hev static libs), supervised process on Windows, osascript-elevated supervisor on macOS, stub elsewhere
 internal/lifecycle    bounded stop (RunBounded), abandoned counter, shared stop operation
@@ -36,10 +37,13 @@ internal/memstats     runtime/metrics reading
 internal/amneziawg    value parsing/validation, endpoint resolution, SOCKS5 wire helpers, outbound rewrite
 internal/runtimetuning GC percent and soft memory limit (mobile only), GOMAXPROCS, startup GC pause
 internal/assets       Xray asset reader (filesystem on desktop, APK fallback on Android/iOS)
+internal/naive        NaiveProxy client as a native Xray outbound (cronet): conf, handler, engine pool, dialer, library lookup
 
 desktop/              bridge (C exports), netbind, nmtun, notify, tunhost, include (C header)
 cmd/skipicore-desktop c-shared entry point
 third_party/          hev-socks5-tunnel submodule + patches; scripts/ builds it and the AAR
+patches/              patch sets applied to xray-core at build time (xray-geodata, xray-naive), see below
+tools/xrayoverlay     applies every set under patches/ and prints the go.mod variant to build with
 testdata/             public_api.golden, the pinned exported API
 ```
 
@@ -177,10 +181,76 @@ asks through one C function, `SkipiCoreDesktopSystemProxy(operation, jsonArgumen
   `linux-…`, `mac-…`), and `decodeLease` accepts its format, so a session of an older app that ended
   without releasing is restored by Core instead of blocking the proxy.
 
+## Patched xray-core
+
+xray-core is neither forked nor vendored. `go run ./tools/xrayoverlay` copies the pinned module to
+`build/xray-overlay/xray-core`, applies **every patch set under `patches/`** and prints a `go.mod` variant
+(`GOFLAGS="-modfile=$(...)"`; `scripts/build-android.sh` adds the replace to go.mod itself while it runs). Two sets
+exist, and two sets may not touch the same xray file:
+
+| Set | What | Needed to build |
+|---|---|---|
+| `xray-geodata` | geo loading: entry table, packed IP sets (start 2.5x faster, 3x less memory) | no, an optimisation |
+| `xray-naive` | `conf.RegisterOutboundConfig`, the one hook the NaiveProxy outbound registers with | **yes**: `internal/naive` does not compile without it |
+
+So every build and test of the Core (CI included) goes through the overlay. The stamp that caches it covers the xray
+version, the patch files and go.mod/go.sum, so a new dependency regenerates it. After an xray-core update run
+`scripts/check-xray-patches.sh` (each set's README says what to redo).
+
+## NaiveProxy outbound
+
+`"protocol": "naive"` with settings `{address, port, user, pass, quic, serverName, headers, insecureConcurrency}`
+(`conf.go` validates; `config.proto` is the stored form, `scripts/gen-naive-proto.sh` regenerates `config.pb.go` with
+a protoc in `build/protoc`). The implementation sits on cronet (github.com/sagernet/cronet-go, Chromium's network
+stack, pinned to one commit in go.mod; the libcronet binary must come from the same commit).
+
+- **Handler** (`outbound.go`): TCP only, one cronet CONNECT stream per Xray connection, copied both ways with
+  `buf.Copy` and `task.Run` like Xray's HTTP outbound. The stream has no half-close, so after the client finished
+  uploading the response gets the policy's `DownlinkOnly` time. UDP fails with "naive: UDP is not supported".
+  `Close` drops the handler's lease.
+- **Pool** (`pool.go`): an engine is a running cronet client (a native thread pool, tens of MB). Engines are shared
+  by a key, the fingerprint of the Config and the outbound's socket options (so different `dialerProxy`, mark, ...
+  never share). A handler takes a lease when created; the engine starts lazily on the first stream, at most 4 at a
+  time (a latency probe of a whole subscription asks for dozens, and a probe that gave up before its engine began
+  does not get one); it stays while a lease is held or a stream is open and closes 60 s after neither is true. A
+  restarting core therefore finds its engine still there. Each stream attaches its instance's DNS and dialer to the
+  engine, so an engine that outlives its instance never uses a closed one.
+- **Dialer** (`dialer.go`): cronet gives the server as a name and never asks its resolver for it, so the dialer
+  resolves it through Xray's DNS (domainStrategy honoured, addresses tried in turn) and dials with
+  `internet.DialSystem` and the outbound's sockopt, which is how the desktop egress controller and link binding
+  apply. A TCP socket comes back as a bare `*net.TCPConn` and cronet dups its descriptor (no relay). UDP for QUIC:
+  DialSystem returns a `PacketConnWrapper` around an unconnected dual-stack socket, which is connected by hand
+  (`udpconnect_*.go`) and returned as a type cronet can reach the `*net.UDPConn` through. With a `dialerProxy` the
+  handler's own `internet.Dialer` is used with the unresolved name; that connection is a pipe and cronet relays it
+  through a socket pair (costs CPU, the only way through a chain). sendThrough works through
+  `SetOutboundGateway`.
+- **Traffic counters**: Xray counts `outbound>>>TAG>>>traffic>>>uplink|downlink` on the connections the outbound
+  handler dials (`Handler.Dial`), which never sees the naive socket (cronet owns it). So `Process` wraps the stream in
+  `stat.CounterConnection` with those counters (payload bytes: uplink = written to the stream, downlink = read),
+  resolved once per handler and only when the stats feature exists and the system policy asks for them. With a
+  `dialerProxy` `Handler.Dial` already counts the wire bytes to the next hop, so the stream is not counted again.
+- **Resolver** (`resolver.go`): answers A and AAAA of the names the engine resolves itself through Xray's DNS.
+  DNS-over-HTTPS is off in the engine (checked against a NetLog in the integration test).
+- **Receive window**: the library default on desktop; 8 MiB on Android for HTTP/2 (the library's default is 128 MiB)
+  unless `receive_window` is set.
+- **Build split**: files that touch cronet carry `android || with_purego` (`engine_cronet.go`); anything else gets
+  `engine_stub.go`, so the outbound still parses and loads but its streams fail with "naive: not available in this
+  build". Android links cronet statically, one `lib_android_<arch>.go` per ABI (NDK r28 or newer; never import
+  `cronet-go/all`). Desktop loads libcronet at run time (`-tags with_purego`).
+- **Library lookup** (`library.go`, `module_*.go`): `SKIPI_CRONET_LIBRARY` if set, else `libcronet.dll|so|dylib`
+  next to the Core library (macOS also `../Frameworks`), never PATH or the working directory. The Core library's
+  folder is found from the address of our own code: `GetModuleHandleEx(FROM_ADDRESS)` on Windows, `/proc/self/maps`
+  on Linux, `dladdr` through purego on macOS. The path is absolute and given to `cronet.LoadLibrary` before the first
+  client; a missing file is an ordinary error from `Process` naming the expected path.
+
 ## Test seams
 
 `createCoreInstance`, `startCoreInstance`, `awgStop`, `startAmneziaWgFn`, `awgReadyTimeout`, `hevTun`, `hevReadyTimeout`,
 `defaultStopTimeout` and `forceStopTimeout`
 (controller.go, amneziawg.go) are package-level variables so `stop_timeout_test.go` can simulate a
-hanging Xray or AmneziaWG close. Tests that touch unexported root state live in the root package;
+hanging Xray or AmneziaWG close. `internal/naive` has `factory` (what makes a cronet client; tests run the pool and
+handlers on a fake), `defaultPool`, the pool's `start`/`afterFunc` (a fake clock for the idle close) and
+`trustedRoots` (the integration test trusts its own CA). The end-to-end test needs `-tags with_purego` and
+`SKIPI_NAIVE_IT=1`, `SKIPI_CRONET_LIBRARY`, `SKIPI_NAIVE_SINGBOX`; everything else in `internal/naive` runs on any
+host, with or without the tag. Tests that touch unexported root state live in the root package;
 tests of an implementation live next to it in `internal/`.

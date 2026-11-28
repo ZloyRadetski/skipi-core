@@ -1,0 +1,24 @@
+syntax = "proto3";
+
+package skipi.naive;
+option go_package = "github.com/ZloyRadetski/skipi-core/internal/naive";
+
+// Config is the settings of a NaiveProxy outbound.
+message Config {
+  // Server host (domain or IP) and port.
+  string address = 1;
+  uint32 port = 2;
+  // Basic credentials; both set or both empty.
+  string user = 3;
+  string pass = 4;
+  // HTTP/3 (QUIC) instead of HTTP/2.
+  bool quic = 5;
+  // TLS server name; the address when empty.
+  string server_name = 6;
+  // Extra request headers of the CONNECT request.
+  map<string, string> headers = 7;
+  // Number of independent connections streams are spread over; 0 or 1 is one.
+  uint32 insecure_concurrency = 8;
+  // Stream receive window in bytes; 0 takes the platform default.
+  uint64 receive_window = 9;
+}
