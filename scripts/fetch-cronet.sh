@@ -42,20 +42,22 @@ if [ "${pinned##*-}" != "${CRONET_GO_COMMIT:0:12}" ]; then
 fi
 
 sha256() {
-  if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1; else shasum -a 256 "$1" | cut -d' ' -f1; fi
+  # From stdin: Git Bash's sha256sum puts a backslash before the sum when the file name holds one.
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum < "$1" | cut -d' ' -f1; else shasum -a 256 < "$1" | cut -d' ' -f1; fi
 }
 
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
-# Only the one platform folder of the commit: the repository carries every platform's archive.
-# MSYS would turn the sparse-checkout pattern into a Windows path.
+# Only the one platform folder of the commit (the repository carries every platform's archive), and the
+# purego loader, which names the functions the library must export. MSYS would turn the sparse-checkout
+# patterns into Windows paths.
 (
   cd "$work"
   git init -q src
   cd src
   git remote add origin https://github.com/sagernet/cronet-go.git
-  MSYS_NO_PATHCONV=1 git sparse-checkout set --no-cone "/lib/$dir/"
+  MSYS_NO_PATHCONV=1 git sparse-checkout set --no-cone "/lib/$dir/" /internal/cronet/loader_unix.go
   git -c core.autocrlf=false fetch -q --depth=1 --filter=blob:none origin "$CRONET_GO_COMMIT"
   git -c core.autocrlf=false checkout -q FETCH_HEAD
 )
@@ -98,15 +100,23 @@ if [ "${#system_libs[@]}" -eq 0 ]; then
   exit 1
 fi
 
-clang++ -dynamiclib -arch "$arch" -mmacosx-version-min=12.0 \
+# 13.0: the archive's objects are built for it.
+clang++ -dynamiclib -arch "$arch" -mmacosx-version-min=13.0 \
   -o "$out/libcronet.dylib" -install_name @rpath/libcronet.dylib \
   "${undefined[@]}" "$src/libcronet.a" \
   -Wl,-exported_symbols_list,"$work/exports.txt" -Wl,-dead_strip \
   "${system_libs[@]}"
 
-missing="$(comm -23 "$work/exports.txt" <(nm -gU "$out/libcronet.dylib" | awk '{ print $3 }' | sort -u))"
+# Every function cronet-go's purego loader looks up must be exported; the rest of the header it never calls.
+grep -oE 'registerFunc\(&[A-Za-z0-9_]+, "[A-Za-z0-9_]+"\)' "$work/src/internal/cronet/loader_unix.go" |
+  sed -E 's/.*"([A-Za-z0-9_]+)".*/_\1/' | sort -u > "$work/required.txt"
+if [ ! -s "$work/required.txt" ]; then
+  echo "cannot read the functions cronet-go's loader needs (internal/cronet/loader_unix.go)" >&2
+  exit 1
+fi
+missing="$(comm -23 "$work/required.txt" <(nm -gU "$out/libcronet.dylib" | awk '{ print $3 }' | sort -u))"
 if [ -n "$missing" ]; then
-  echo "libcronet.dylib does not export:" >&2
+  echo "libcronet.dylib does not export what cronet-go loads:" >&2
   echo "$missing" >&2
   exit 1
 fi

@@ -23,7 +23,8 @@ case "$platform" in
 esac
 
 sha256() {
-  if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1; else shasum -a 256 "$1" | cut -d' ' -f1; fi
+  # From stdin: Git Bash's sha256sum puts a backslash before the sum when the file name holds one.
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum < "$1" | cut -d' ' -f1; else shasum -a 256 < "$1" | cut -d' ' -f1; fi
 }
 
 name="sing-box-$VERSION-$platform"
