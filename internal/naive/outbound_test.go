@@ -4,6 +4,7 @@
 package naive
 
 import (
+	"sync/atomic"
 	"context"
 	"errors"
 	"io"
@@ -446,5 +447,73 @@ func BenchmarkDownlink(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+// countChunkBuffers counts the large read buffers taken from and given back to the pool.
+func countChunkBuffers(t *testing.T) (taken, returned *atomic.Int32) {
+	t.Helper()
+	taken, returned = new(atomic.Int32), new(atomic.Int32)
+	origTake, origReturn := takeChunkBuffer, returnChunkBuffer
+	takeChunkBuffer = func() *[]byte { taken.Add(1); return origTake() }
+	returnChunkBuffer = func(b *[]byte) { returned.Add(1); origReturn(b) }
+	t.Cleanup(func() { takeChunkBuffer, returnChunkBuffer = origTake, origReturn })
+	return taken, returned
+}
+
+// A download grows the read to chunkMax: that buffer comes from a pool and goes back when the stream ends, instead of
+// two fresh allocations (16 and 32 KiB) per stream.
+func TestChunkReaderTakesTheLargeBufferFromThePoolAndGivesItBack(t *testing.T) {
+	taken, returned := countChunkBuffers(t)
+	r := newChunkReader(&dataStream{size: 1 << 20})
+	for {
+		mb, err := r.ReadMultiBuffer()
+		buf.ReleaseMulti(mb)
+		if err != nil {
+			break
+		}
+	}
+	r.release()
+	r.release() // a second release gives nothing back twice
+	if taken.Load() != 1 || returned.Load() != 1 {
+		t.Fatalf("taken = %d, returned = %d, want one large buffer taken and given back", taken.Load(), returned.Load())
+	}
+	// A stream of small answers never takes one.
+	small := newChunkReader(&dataThenError{})
+	small.ReadMultiBuffer()
+	small.release()
+	if taken.Load() != 1 {
+		t.Fatalf("a small stream took a large buffer")
+	}
+}
+
+func TestProcessGivesTheLargeReadBufferBack(t *testing.T) {
+	taken, returned := countChunkBuffers(t)
+	p, f, _ := newTestPool(t)
+	const size = 1 << 20
+	f.dial = func(ctx context.Context, network string, dest M.Socksaddr) (net.Conn, error) {
+		return &dataStream{size: size}, nil
+	}
+	h := testHandler(t, testConfig("naive.example.com"), p)
+	l := newTestLink()
+	done := make(chan error, 1)
+	go func() { done <- h.Process(processCtx(tcpTarget("example.org", 80)), l.link, nil) }()
+	pos := 0
+	for pos < size {
+		mb, err := l.down.ReadMultiBuffer()
+		if err != nil {
+			t.Fatalf("after %d bytes: %v", pos, err)
+		}
+		pos += int(mb.Len())
+		buf.ReleaseMulti(mb)
+	}
+	_ = l.up.Close()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Process did not end")
+	}
+	if taken.Load() == 0 || taken.Load() != returned.Load() {
+		t.Fatalf("taken = %d, returned = %d", taken.Load(), returned.Load())
 	}
 }

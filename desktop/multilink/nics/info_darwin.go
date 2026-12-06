@@ -4,6 +4,7 @@
 package nics
 
 import (
+	"context"
 	"net"
 	"os/exec"
 	"regexp"
@@ -163,8 +164,19 @@ func portName(ifname string) string {
 	return ports.names[ifname]
 }
 
+// networksetupCommand lists the hardware ports; networksetupTimeout bounds it, since it runs under ports.mu, which
+// the multilink status waits behind. Tests replace both.
+var (
+	networksetupCommand = []string{"/usr/sbin/networksetup", "-listallhardwareports"}
+	networksetupTimeout = 3 * time.Second
+)
+
 func listPorts() map[string]string {
-	out, err := exec.Command("/usr/sbin/networksetup", "-listallhardwareports").Output()
+	ctx, cancel := context.WithTimeout(context.Background(), networksetupTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, networksetupCommand[0], networksetupCommand[1:]...)
+	cmd.WaitDelay = time.Second
+	out, err := cmd.Output()
 	if err != nil {
 		return nil
 	}

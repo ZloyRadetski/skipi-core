@@ -275,7 +275,7 @@ func stopAmneziaWg(timeoutMillis int64, evenSession bool) error {
 func IsAmneziaWgRunning() bool {
 	awgGlobalMu.Lock()
 	defer awgGlobalMu.Unlock()
-	return activeAwgRunner != nil && activeAwgRunner.running
+	return activeAwgRunner != nil && activeAwgRunner.running.Load()
 }
 
 // RewriteWireguardOutboundToSocks rewrites wireguard/amneziawg outbounds in Xray JSON to point to a local SOCKS5 listener.

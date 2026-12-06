@@ -46,3 +46,13 @@ func (p *dummySocketProtector) Protect(fd int) bool {
 	p.protectedCount++
 	return true
 }
+
+// setRunningForTest marks a runner built by a test (no device behind it) as up or down.
+func (r *AmneziaWgRunner) setRunningForTest(running bool) { r.running.Store(running) }
+
+// runningAwgRunner is a runner marked up, with no device behind it.
+func runningAwgRunner(socksPort int) *AmneziaWgRunner {
+	r := &AmneziaWgRunner{socksPort: socksPort}
+	r.running.Store(true)
+	return r
+}

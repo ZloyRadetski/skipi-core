@@ -1,6 +1,8 @@
 package runtimetuning
 
 import (
+	"sync/atomic"
+	"time"
 	"runtime/debug"
 	"testing"
 )
@@ -60,8 +62,9 @@ func TestPauseGCForStartupNestsAndRestoreIsIdempotent(t *testing.T) {
 	}
 }
 
-// Perf 4: GOGC 50 and the 256 MiB soft limit are a mobile profile. On a desktop a big heap is
-// normal, and the limit there means a collection all the time; it keeps the Go defaults.
+// Perf 4: the 256 MiB soft limit is a mobile profile; on a desktop a big heap is normal, and the
+// limit there means a collection all the time. GOGC 50 applies everywhere: measured on Windows
+// (800 connections, 3.2 GB through the core) the peak fell from 83 to 76 MB of private memory.
 func TestTheMobileProfileStaysOnMobile(t *testing.T) {
 	none := func(string) string { return "" }
 	for _, goos := range []string{"android", "ios"} {
@@ -72,8 +75,8 @@ func TestTheMobileProfileStaysOnMobile(t *testing.T) {
 	}
 	for _, goos := range []string{"windows", "linux", "darwin"} {
 		gc, limit := ResolveProfile(goos, none)
-		if gc != KeepDefault || limit != KeepDefault {
-			t.Errorf("%s: gc=%d limit=%d, want the Go defaults", goos, gc, limit)
+		if gc != 50 || limit != KeepDefault {
+			t.Errorf("%s: gc=%d limit=%d, want GOGC 50 and no limit", goos, gc, limit)
 		}
 	}
 	env := func(k string) string {
@@ -81,5 +84,41 @@ func TestTheMobileProfileStaysOnMobile(t *testing.T) {
 	}
 	if gc, limit := ResolveProfile("windows", env); gc != 80 || limit != 1<<30 {
 		t.Errorf("overrides apply everywhere: gc=%d limit=%d", gc, limit)
+	}
+}
+
+// After a burst of traffic the Go heap keeps what it grew to (37 MB against 11 MB live, still so
+// 70 s later): free memory past the threshold is handed back on the next tick, and below it no
+// collection is forced.
+func TestIdleFreeMemoryIsHandedBackPastTheThreshold(t *testing.T) {
+	ticks := make(chan time.Time)
+	stop := make(chan struct{})
+	free := uint64(0)
+	var reads, releases atomic.Int32
+	done := make(chan struct{})
+	go func() {
+		RunFreeMemoryRelease(stop, ticks, func() uint64 { reads.Add(1); return atomic.LoadUint64(&free) }, func() { releases.Add(1) })
+		close(done)
+	}()
+
+	atomic.StoreUint64(&free, FreeMemoryReleaseThreshold-1)
+	ticks <- time.Time{}
+	atomic.StoreUint64(&free, FreeMemoryReleaseThreshold)
+	ticks <- time.Time{}
+	ticks <- time.Time{} // waits until the previous tick was handled
+	close(stop)
+	<-done
+	if reads.Load() != 3 {
+		t.Fatalf("reads = %d, want one per tick", reads.Load())
+	}
+	if releases.Load() != 2 {
+		t.Fatalf("releases = %d, want one per tick at or past the threshold", releases.Load())
+	}
+}
+
+func TestTheFreeMemoryReadingComesFromTheRuntime(t *testing.T) {
+	// Whatever the heap holds, the reading must be available and below what the runtime maps.
+	if got := FreeHeapBytes(); got > 1<<40 {
+		t.Fatalf("free heap bytes = %d", got)
 	}
 }

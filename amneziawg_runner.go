@@ -29,9 +29,10 @@ type AmneziaWgRunner struct {
 	localAddrs []netip.Addr
 	listener   net.Listener
 	socksPort  int
-	running    bool
-	cancel     context.CancelFunc
-	protector  SocketProtector
+	// running is written under mu and read without it (IsAmneziaWgRunning must not wait for a slow stop).
+	running   atomic.Bool
+	cancel    context.CancelFunc
+	protector SocketProtector
 	// sessionOwned marks the runner of a session; the public start and stop leave it alone.
 	sessionOwned bool
 	// socksUser and socksPass, when set, are required from every SOCKS client.
@@ -143,7 +144,7 @@ func (r *AmneziaWgRunner) Start() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	if r.running {
+	if r.running.Load() {
 		return nil
 	}
 
@@ -166,7 +167,7 @@ func (r *AmneziaWgRunner) Start() error {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	r.cancel = cancel
-	r.running = true
+	r.running.Store(true)
 
 	go r.serveSocks(ctx, ln)
 	return nil
@@ -213,10 +214,10 @@ func (r *AmneziaWgRunner) Stop() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	if !r.running {
+	if !r.running.Load() {
 		return nil
 	}
-	r.running = false
+	r.running.Store(false)
 
 	if r.cancel != nil {
 		r.cancel()

@@ -542,3 +542,91 @@ func TestPoolReleaseClearsItsOwnEnvironmentOnly(t *testing.T) {
 		t.Fatal("a handler's close cleared an environment that is not its own")
 	}
 }
+
+// blockingCloserClient holds CloseAllConnections open until released and records whether Close ran meanwhile:
+// cronet's CloseAllConnections walks the engines with no lock against Close, which destroys them.
+type blockingCloserClient struct {
+	*fakeClient
+	inside       chan struct{}
+	release      chan struct{}
+	closing      atomic.Bool
+	closedInside atomic.Bool
+}
+
+func (c *blockingCloserClient) CloseAllConnections() {
+	c.closing.Store(true)
+	close(c.inside)
+	<-c.release
+	c.closing.Store(false)
+}
+
+func (c *blockingCloserClient) Close() error {
+	if c.closing.Load() {
+		c.closedInside.Store(true)
+	}
+	return c.fakeClient.Close()
+}
+
+func TestPoolIdleCloseWaitsForCloseAllConnections(t *testing.T) {
+	p, _, clock := newTestPool(t)
+	c := &blockingCloserClient{fakeClient: &fakeClient{}, inside: make(chan struct{}), release: make(chan struct{})}
+	p.start = func(engineSpec) (client, error) { return c, nil }
+	l := acquire(p, testConfig("a.example.com"), nil)
+	useOnce(t, l)
+	l.release() // the engine is now on the idle timer
+
+	closeAllDone := make(chan struct{})
+	go func() { p.closeAllConnections(); close(closeAllDone) }()
+	<-c.inside
+
+	// The idle time runs out while the connections are being dropped.
+	expired := make(chan struct{})
+	go func() { clock.fire(); close(expired) }()
+	select {
+	case <-expired:
+	case <-time.After(100 * time.Millisecond):
+	}
+	if c.closedInside.Load() {
+		t.Fatal("the engine was closed (destroyed) while CloseAllConnections was still walking it")
+	}
+	close(c.release)
+	<-closeAllDone
+	<-expired
+	if !c.closed.Load() {
+		t.Fatal("the idle engine was never closed")
+	}
+}
+
+// A latency probe of a subscription starts an engine per naive server; once the probe instances are closed nobody
+// holds them, and each would keep its threads and tens of megabytes for the idle minute. closeIdle drops them at
+// once, and leaves what a running core holds or a stream still uses.
+func TestPoolCloseIdleDropsOnlyEnginesNobodyHolds(t *testing.T) {
+	p, f, clock := newTestPool(t)
+	probed := acquire(p, testConfig("probed.example.com"), nil)
+	useOnce(t, probed)
+	probed.release() // the probe instance closed: on the idle timer now
+
+	held := acquire(p, testConfig("tunnel.example.com"), nil)
+	useOnce(t, held) // the running core's handler
+
+	streaming := acquire(p, testConfig("stream.example.com"), nil)
+	_, done := mustUse(t, streaming)
+	streaming.release() // released, but a stream is still open
+
+	p.closeIdle()
+
+	if !f.client(0).closed.Load() {
+		t.Fatal("the engine nobody holds is still open")
+	}
+	if f.client(1).closed.Load() || f.client(2).closed.Load() {
+		t.Fatal("an engine that is held or still streaming was closed")
+	}
+	if p.size() != 2 {
+		t.Fatalf("pool keeps %d engines, want the 2 in use", p.size())
+	}
+	clock.fire() // the closed engine's idle timer, if still armed, must do nothing
+	done()
+	if f.started() != 3 {
+		t.Fatalf("started = %d", f.started())
+	}
+}

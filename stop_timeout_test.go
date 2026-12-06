@@ -376,7 +376,7 @@ func TestStopAmneziaWgWithTimeoutDetachesHungClose(t *testing.T) {
 		return nil
 	}
 	awgGlobalMu.Lock()
-	activeAwgRunner = &AmneziaWgRunner{running: true}
+	activeAwgRunner = runningAwgRunner(0)
 	awgGlobalMu.Unlock()
 	t.Cleanup(func() {
 		awgStop = origStop
@@ -406,7 +406,7 @@ func TestStopAmneziaWgWithTimeoutCompletes(t *testing.T) {
 	origStop := awgStop
 	awgStop = func(*AmneziaWgRunner) error { return errors.New("awg boom") }
 	awgGlobalMu.Lock()
-	activeAwgRunner = &AmneziaWgRunner{running: true}
+	activeAwgRunner = runningAwgRunner(0)
 	awgGlobalMu.Unlock()
 	t.Cleanup(func() { awgStop = origStop })
 	if err := StopAmneziaWgWithTimeout(1000); err == nil || err.Error() != "awg boom" {

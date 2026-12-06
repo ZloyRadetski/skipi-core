@@ -52,7 +52,14 @@ func acquireProbeSlot() func() {
 // closeProbeInstance closes a probe instance within probeCloseTimeout.
 func closeProbeInstance(c io.Closer) {
 	_, _ = lifecycle.RunBounded(c.Close, probeCloseTimeout, nil)
+	if AfterProbe != nil {
+		AfterProbe()
+	}
 }
+
+// AfterProbe runs after each probe instance is closed; the core sets it to drop the NaiveProxy engines that only the
+// probe used (naive.CloseIdleEngines). A package variable, so this package needs no import of the outbound.
+var AfterProbe func()
 
 // Delay tests the latency of an outbound proxy configuration against a target URL.
 // It optimizes performance by stripping inbounds and non-essential app modules.

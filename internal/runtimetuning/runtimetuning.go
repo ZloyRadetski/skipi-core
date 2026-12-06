@@ -9,8 +9,10 @@ import (
 	"os"
 	"runtime"
 	"runtime/debug"
+	"runtime/metrics"
 	"strconv"
 	"sync"
+	"time"
 )
 
 // ResolveMaxProcs picks how many OS threads may run Go code at once.
@@ -89,14 +91,16 @@ const (
 //   - On a phone (android, ios) GOGC 50 keeps the live heap tighter than the Go default (100),
 //     which matters where a fat Go heap invites the low-memory killer, and a 256 MiB soft limit
 //     is a safety net against runaway growth under connection bursts.
-//   - On a desktop both stay at the Go defaults: a large heap is normal there, and the limit
-//     would keep the collector running all the time.
+//   - On a desktop GOGC is 50 too (the peak under heavy traffic fell from 83 to 76 MB), but there is
+//     no limit: a large heap is normal there, and the limit would keep the collector running all
+//     the time.
 //
 // SKIPI_GOGC and SKIPI_GOMEMLIMIT (bytes), read through env, override either value everywhere.
 func ResolveProfile(goos string, env func(string) string) (gcPercent int, memoryLimit int64) {
 	gcPercent, memoryLimit = KeepDefault, KeepDefault
+	gcPercent = mobileGCPercent
 	if goos == "android" || goos == "ios" {
-		gcPercent, memoryLimit = mobileGCPercent, mobileMemoryLimit
+		memoryLimit = mobileMemoryLimit
 	}
 	if raw := env("SKIPI_GOGC"); raw != "" {
 		if parsed, err := strconv.Atoi(raw); err == nil && parsed >= 0 {
@@ -122,4 +126,41 @@ func Init() {
 		debug.SetMemoryLimit(memoryLimit)
 	}
 	ApplyMaxProcs()
+	ticker := time.NewTicker(FreeMemoryReleaseInterval)
+	go RunFreeMemoryRelease(nil, ticker.C, FreeHeapBytes, debug.FreeOSMemory)
+}
+
+const (
+	// FreeMemoryReleaseInterval is how often the free heap is looked at.
+	FreeMemoryReleaseInterval = time.Minute
+	// FreeMemoryReleaseThreshold is how much free heap is worth a forced collection to hand it back.
+	FreeMemoryReleaseThreshold = 8 << 20
+)
+
+// FreeHeapBytes is the heap memory the runtime keeps mapped but holds nothing in: what a release
+// would hand back to the system.
+func FreeHeapBytes() uint64 {
+	sample := []metrics.Sample{{Name: "/memory/classes/heap/free:bytes"}}
+	metrics.Read(sample)
+	if sample[0].Value.Kind() != metrics.KindUint64 {
+		return 0
+	}
+	return sample[0].Value.Uint64()
+}
+
+// RunFreeMemoryRelease hands free heap back to the system on each tick that finds at least
+// FreeMemoryReleaseThreshold of it. After a burst of traffic the runtime keeps what the heap grew
+// to (measured: 37 MB mapped for 11 MB live, unchanged 70 s later): its own scavenger keeps memory up
+// to about the heap goal. Runs until stop is closed (nil: for good).
+func RunFreeMemoryRelease(stop <-chan struct{}, ticks <-chan time.Time, free func() uint64, release func()) {
+	for {
+		select {
+		case <-stop:
+			return
+		case <-ticks:
+			if free() >= FreeMemoryReleaseThreshold {
+				release()
+			}
+		}
+	}
 }

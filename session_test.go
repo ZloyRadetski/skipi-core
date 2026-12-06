@@ -93,7 +93,7 @@ func installFakeAwg(t *testing.T, listenDelay time.Duration) *fakeAwg {
 func (f *fakeAwg) start(port int, delay time.Duration) error {
 	f.started.Add(1)
 	awgGlobalMu.Lock()
-	activeAwgRunner = &AmneziaWgRunner{running: true, socksPort: port}
+	activeAwgRunner = runningAwgRunner(port)
 	awgGlobalMu.Unlock()
 	if delay >= 0 {
 		go func() {

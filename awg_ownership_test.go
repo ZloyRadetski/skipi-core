@@ -19,7 +19,7 @@ func installBlockingAwgBuild(t *testing.T) (entered, release chan struct{}, stop
 	buildAwgRunner = func(string, int) (*AmneziaWgRunner, error) {
 		entered <- struct{}{}
 		<-release
-		return &AmneziaWgRunner{running: true}, nil
+		return runningAwgRunner(0), nil
 	}
 	awgStop = func(*AmneziaWgRunner) error { n++; return nil }
 	t.Cleanup(func() {

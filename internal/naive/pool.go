@@ -65,10 +65,39 @@ func (p *pool) closeAllConnections() {
 	}
 	p.mu.Unlock()
 	// Outside the lock: closing a connection calls back into the engine's threads, which must not wait for the pool.
+	// Under nativeMu: cronet's CloseAllConnections walks the native engines with no lock against Close, which
+	// destroys them, so an engine reaching its idle close meanwhile would be used after it was freed.
+	p.nativeMu.Lock()
+	defer p.nativeMu.Unlock()
 	for _, c := range clients {
 		if cc, ok := c.(connectionCloser); ok {
 			cc.CloseAllConnections()
 		}
+	}
+}
+
+// CloseIdleEngines closes at once every started engine nobody holds and no stream uses, instead of after the idle
+// time. A latency probe calls it when its instance is closed: it may have started an engine per naive server, and
+// each is a native thread pool and tens of megabytes. An engine the running core holds stays.
+func CloseIdleEngines() { defaultPool.closeIdle() }
+
+func (p *pool) closeIdle() {
+	p.mu.Lock()
+	var clients []client
+	for key, e := range p.engines {
+		if e.refs > 0 || e.inflight > 0 || e.client == nil || e.starting != nil {
+			continue
+		}
+		clients = append(clients, e.client)
+		e.client = nil
+		e.cancelIdleLocked()
+		delete(p.engines, key)
+	}
+	p.mu.Unlock()
+	p.nativeMu.Lock()
+	defer p.nativeMu.Unlock()
+	for _, c := range clients {
+		_ = c.Close()
 	}
 }
 
@@ -136,6 +165,9 @@ func receiveWindow(cfg *Config, goos string) uint64 {
 type pool struct {
 	mu      sync.Mutex
 	engines map[engineKey]*engine
+	// nativeMu keeps a client's Close (which destroys its native engines) from running while CloseAllConnections
+	// walks them. Never taken under mu.
+	nativeMu sync.Mutex
 
 	startSlots chan struct{}
 	idle       time.Duration
@@ -367,5 +399,7 @@ func (e *engine) expire(gen uint64) {
 		delete(p.engines, e.key)
 	}
 	p.mu.Unlock()
+	p.nativeMu.Lock()
+	defer p.nativeMu.Unlock()
 	_ = c.Close()
 }

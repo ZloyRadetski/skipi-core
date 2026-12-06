@@ -175,7 +175,10 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 	}
 	responseDone := func() error {
 		defer timer.SetTimeout(sessionPolicy.Timeouts.UplinkOnly)
-		return buf.Copy(newChunkReader(conn), link.Writer, buf.UpdateActivity(timer))
+		reader := newChunkReader(conn)
+		// Here, on the goroutine that reads: the large buffer goes back only when no read can use it.
+		defer reader.release()
+		return buf.Copy(reader, link.Writer, buf.UpdateActivity(timer))
 	}
 	if newCtx != nil {
 		ctx = newCtx
@@ -199,14 +202,32 @@ const (
 
 // chunkReader reads the stream in big pieces and hands them on as xray buffers.
 //
-// The read buffer starts small and doubles each time a read fills it, up to chunkMax, so a stream that carries a
-// download gets the big reads and one that carries a few small answers never holds more than chunkStart. The data is
+// The read buffer starts small and becomes chunkMax once a read fills it, so a stream that carries a download gets
+// the big reads and one that carries a few small answers never holds more than chunkStart. The large buffer comes
+// from a pool and goes back with release, when the stream ends. The data is
 // copied once, out of the read buffer into pooled xray buffers (buf.Size each), which the writer owns and releases.
 // There is one read per ReadMultiBuffer call, so the writer's pace is still the reader's: nothing is read ahead.
 type chunkReader struct {
-	conn net.Conn
-	tmp  []byte
-	err  error // an error that came with data, returned after it
+	conn   net.Conn
+	tmp    []byte
+	pooled *[]byte // the large buffer tmp is, once taken from the pool
+	err    error   // an error that came with data, returned after it
+}
+
+var chunkBuffers = sync.Pool{New: func() any { b := make([]byte, chunkMax); return &b }}
+
+// Seams for the large pooled read buffer, so tests can count them.
+var (
+	takeChunkBuffer   = func() *[]byte { return chunkBuffers.Get().(*[]byte) }
+	returnChunkBuffer = func(b *[]byte) { chunkBuffers.Put(b) }
+)
+
+// release gives the large read buffer back to the pool. The reader must not be read after it.
+func (r *chunkReader) release() {
+	if r.pooled != nil {
+		returnChunkBuffer(r.pooled)
+		r.pooled, r.tmp = nil, nil
+	}
 }
 
 func newChunkReader(conn net.Conn) *chunkReader { return &chunkReader{conn: conn} }
@@ -223,8 +244,9 @@ func (r *chunkReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
 	var mb buf.MultiBuffer
 	if n > 0 {
 		mb = buf.MergeBytes(nil, r.tmp[:n])
-		if n == len(r.tmp) && len(r.tmp) < chunkMax {
-			r.tmp = make([]byte, min(2*len(r.tmp), chunkMax))
+		if n == len(r.tmp) && r.pooled == nil {
+			r.pooled = takeChunkBuffer()
+			r.tmp = *r.pooled
 		}
 	}
 	if err != nil {

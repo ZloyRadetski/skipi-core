@@ -257,3 +257,15 @@ func TestDelaysMeasureEveryTagThroughOneInstance(t *testing.T) {
 		t.Fatalf("a config that does not load fails every tag: %s", out)
 	}
 }
+
+// After a probe instance is closed, AfterProbe runs (the NaiveProxy pool drops the engines only the probe used).
+func TestAfterProbeRunsOnceTheInstanceIsClosed(t *testing.T) {
+	var calls int
+	original := AfterProbe
+	AfterProbe = func() { calls++ }
+	t.Cleanup(func() { AfterProbe = original })
+	closeProbeInstance(io.NopCloser(nil))
+	if calls != 1 {
+		t.Fatalf("AfterProbe ran %d times", calls)
+	}
+}
