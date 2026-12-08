@@ -19,6 +19,7 @@ import (
 	"github.com/ZloyRadetski/skipi-core/internal/connlog"
 	"github.com/ZloyRadetski/skipi-core/internal/lifecycle"
 	"github.com/ZloyRadetski/skipi-core/internal/runtimetuning"
+	"github.com/ZloyRadetski/skipi-core/internal/sysdialer"
 	"github.com/ZloyRadetski/skipi-core/internal/xraylog"
 )
 
@@ -256,6 +257,7 @@ func (c *CoreController) runStart(myGen uint64, load func() (*core.Config, error
 	var statsManager corestats.Manager
 	if real, ok := server.(*core.Instance); ok {
 		connlog.Install(real, connLog)
+		sysdialer.Install(real)
 		if mgr := real.GetFeature(corestats.ManagerType()); mgr != nil {
 			if sm, ok := mgr.(corestats.Manager); ok {
 				statsManager = sm
@@ -269,6 +271,7 @@ func (c *CoreController) runStart(myGen uint64, load func() (*core.Config, error
 		// A Close that hangs is abandoned rather than allowed to hang this start.
 		_, _ = lifecycle.RunBounded(server.Close, defaultStopTimeout, nil)
 		connlog.Clear(connLog)
+		clearSystemDialer(server)
 		err = fmt.Errorf("failed to start xray instance: %w", err)
 		fail(err)
 		return err
@@ -279,6 +282,7 @@ func (c *CoreController) runStart(myGen uint64, load func() (*core.Config, error
 			// The hook already stopped what it started; undo Xray the same bounded way.
 			_, _ = lifecycle.RunBounded(server.Close, defaultStopTimeout, nil)
 			connlog.Clear(connLog)
+			clearSystemDialer(server)
 			if errors.Is(err, errStartAborted) {
 				return err // ForceStop already reset the controller; the caller stops AmneziaWG
 			}
@@ -292,6 +296,7 @@ func (c *CoreController) runStart(myGen uint64, load func() (*core.Config, error
 		// ForceStop aborted this start while Xray was still coming up: do not install it.
 		c.mu.Unlock()
 		connlog.Clear(connLog)
+		clearSystemDialer(server)
 		lifecycle.CloseInBackground(server)
 		if ownsHev {
 			_ = stopHevIfOwned(c, myGen, defaultStopTimeout)
@@ -450,6 +455,7 @@ func (c *CoreController) stopWithinReason(d time.Duration, reason string) error 
 	c.mu.Lock()
 	connlog.Clear(c.connLog.Load())
 	c.connLog.Store(nil)
+	clearSystemDialer(c.instance)
 	c.instance = nil
 	c.statsManager = nil
 	c.trafficStatsTotals = nil
@@ -537,3 +543,10 @@ var (
 	dupTunFd   = platformDupTunFd
 	closeTunFd = platformCloseTunFd
 )
+
+// clearSystemDialer forgets a session instance that has stopped or never started.
+func clearSystemDialer(inst coreInstance) {
+	if real, ok := inst.(*core.Instance); ok {
+		sysdialer.Clear(real)
+	}
+}

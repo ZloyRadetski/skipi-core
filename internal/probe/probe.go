@@ -25,6 +25,7 @@ import (
 
 	"github.com/ZloyRadetski/skipi-core/internal/connlog"
 	"github.com/ZloyRadetski/skipi-core/internal/lifecycle"
+	"github.com/ZloyRadetski/skipi-core/internal/sysdialer"
 )
 
 // Every probe builds a whole Xray instance. The host decides how many it runs at once, but Core
@@ -273,6 +274,7 @@ func startOutboundTestInstance(configJSON string) (*core.Instance, error) {
 		return nil, fmt.Errorf("failed to create test instance: %w", err)
 	}
 	connlog.Restore()
+	sysdialer.Restore()
 
 	if err := server.Start(); err != nil {
 		_ = server.Close()
