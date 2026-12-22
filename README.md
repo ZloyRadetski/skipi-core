@@ -45,8 +45,9 @@ prefix is passed to `gomobile` as one argument.
 ### Patched xray-core
 
 The Core is built against xray-core with small patches: one set speeds up geo loading (about 2.5x faster
-tunnel start, about 3x lower peak memory with heavy geo rules, `patches/xray-geodata`), the other adds the hook
-the NaiveProxy outbound registers itself with (`patches/xray-naive`). Every set under `patches/` is applied at
+tunnel start, about 3x lower peak memory with heavy geo rules, `patches/xray-geodata`), one adds the hook
+the NaiveProxy outbound registers itself with (`patches/xray-naive`), and one makes balancer probes cheaper on the
+battery (`patches/xray-observatory`). Every set under `patches/` is applied at
 build time by `go run ./tools/xrayoverlay`, which prints a `go.mod` variant to build with:
 `GOFLAGS="-modfile=$(go run ./tools/xrayoverlay)"`. The desktop build in skipi-box does this;
 `scripts/build-android.sh` adds the same `replace` to go.mod while it runs (gomobile cannot use

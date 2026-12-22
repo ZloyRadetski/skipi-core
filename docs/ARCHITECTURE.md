@@ -42,7 +42,7 @@ internal/naive        NaiveProxy client as a native Xray outbound (cronet): conf
 desktop/              bridge (C exports), netbind, nmtun, notify, tunhost, include (C header)
 cmd/skipicore-desktop c-shared entry point
 third_party/          hev-socks5-tunnel submodule + patches; scripts/ builds it and the AAR
-patches/              patch sets applied to xray-core at build time (xray-geodata, xray-naive), see below
+patches/              patch sets applied to xray-core at build time (xray-geodata, xray-naive, xray-observatory), see below
 tools/xrayoverlay     applies every set under patches/ and prints the go.mod variant to build with
 testdata/             public_api.golden, the pinned exported API
 ```

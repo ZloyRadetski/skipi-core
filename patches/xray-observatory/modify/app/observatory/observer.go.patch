@@ -1,0 +1,84 @@
+--- a/app/observatory/observer.go
++++ b/app/observatory/observer.go
+@@ -33,13 +33,26 @@
+ 	status     []*OutboundStatus
+ 
+ 	finished *done.Instance
++	// asked holds one token once the results were read after the last round began.
++	asked chan struct{}
+ 
+ 	ohm        outbound.Manager
+ 	dispatcher routing.Dispatcher
+ }
+ 
+ func (o *Observer) GetObservation(ctx context.Context) (proto.Message, error) {
+-	return &ObservationResult{Status: o.status}, nil
++	select {
++	case o.asked <- struct{}{}:
++	default:
++	}
++	// A balancer reads the result while the next round writes it, so it gets a copy.
++	o.statusLock.Lock()
++	defer o.statusLock.Unlock()
++	status := make([]*OutboundStatus, len(o.status))
++	for i, member := range o.status {
++		status[i] = proto.Clone(member).(*OutboundStatus)
++	}
++	return &ObservationResult{Status: status}, nil
+ }
+ 
+ func (o *Observer) Type() interface{} {
+@@ -94,6 +107,7 @@
+ 				}
+ 				time.Sleep(sleepTime)
+ 			}
++			o.waitUntilAsked()
+ 			continue
+ 		}
+ 
+@@ -115,6 +129,16 @@
+ 			}
+ 		}
+ 		time.Sleep(sleepTime)
++		o.waitUntilAsked()
++	}
++}
++
++// waitUntilAsked holds the next round back until a balancer has read the results, that is, until it routed a
++// connection. Probing members nobody is using only costs traffic and battery.
++func (o *Observer) waitUntilAsked() {
++	select {
++	case <-o.asked:
++	case <-o.finished.Wait():
+ 	}
+ }
+ 
+@@ -162,6 +186,8 @@
+ 			return connection, nil
+ 		},
+ 		TLSHandshakeTimeout: time.Second * 5,
++		// The transport lives for this one request: a kept-alive connection would stay open through the outbound.
++		DisableKeepAlives: true,
+ 	}
+ 	httpClient := &http.Client{
+ 		Transport: &httpTransport,
+@@ -243,12 +269,17 @@
+ 	if err != nil {
+ 		return nil, errors.New("Cannot get depended features").Base(err)
+ 	}
++	return newObserver(ctx, config, outboundManager, dispatcher), nil
++}
++
++func newObserver(ctx context.Context, config *Config, ohm outbound.Manager, dispatcher routing.Dispatcher) *Observer {
+ 	return &Observer{
+ 		config:     config,
+ 		ctx:        ctx,
+-		ohm:        outboundManager,
++		ohm:        ohm,
+ 		dispatcher: dispatcher,
+-	}, nil
++		asked:      make(chan struct{}, 1),
++	}
+ }
+ 
+ func init() {
