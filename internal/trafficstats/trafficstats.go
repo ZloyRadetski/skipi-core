@@ -11,7 +11,7 @@ import (
 	"strconv"
 	"strings"
 
-	corestats "github.com/xtls/xray-core/features/stats"
+	corestats "github.com/xtls/xray-core/app/stats"
 )
 
 // Bytes is deliberately kept private to the binding: the mobile side only
@@ -30,9 +30,14 @@ type Snapshot struct {
 // EmptySnapshotJSON is what a stopped controller reports.
 const EmptySnapshotJSON = `{"inbound":{},"outbound":{}}`
 
+// Counters is the part of Xray's stats manager Drain needs.
+type Counters interface {
+	VisitCounters(visitor func(string, corestats.Counter) bool)
+}
+
 // Drain moves the new Xray counter values into the cumulative totals and returns just this
 // drain's deltas. totals must be non-nil.
-func Drain(manager corestats.Manager, totals map[string]int64) map[string]int64 {
+func Drain(manager Counters, totals map[string]int64) map[string]int64 {
 	deltas := make(map[string]int64)
 	manager.VisitCounters(func(name string, counter corestats.Counter) bool {
 		if !isCounter(name) {

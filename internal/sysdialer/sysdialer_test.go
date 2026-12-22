@@ -4,6 +4,7 @@
 package sysdialer
 
 import (
+	"context"
 	"strings"
 	"testing"
 
@@ -35,7 +36,7 @@ func newInstance(t *testing.T, configJSON string) *core.Instance {
 
 func lookUp(t *testing.T, domain string) string {
 	t.Helper()
-	ips, err := internet.LookupForIP(domain, internet.DomainStrategy_USE_IP4, nil)
+	ips, err := internet.LookupForIP(context.Background(), domain, internet.DomainStrategy_USE_IP4, nil)
 	if err != nil || len(ips) == 0 {
 		return ""
 	}

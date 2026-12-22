@@ -14,9 +14,9 @@ import (
 
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
+	xdns "github.com/xtls/xray-core/app/dns/types"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
-	xdns "github.com/xtls/xray-core/features/dns"
 	"github.com/xtls/xray-core/transport/internet"
 )
 
@@ -39,7 +39,7 @@ const raceDelay = 250 * time.Millisecond
 //     bare *net.TCPConn, and cronet dups its descriptor and takes the socket over: the fast path, no relay. UDP
 //     (QUIC) is returned as a connected *net.UDPConn for the same reason.
 //   - Chain: with a dialerProxy the connection must leave through another outbound, so the handler's own
-//     internet.Dialer is used with the unresolved name. That connection is a pipe, not a socket: cronet relays it
+//     dialer is used with the unresolved name. That connection is a pipe, not a socket: cronet relays it
 //     through a socket pair, which costs CPU but is the only way through a chain.
 type dialer struct {
 	env     *atomic.Pointer[dialEnv]
@@ -243,9 +243,9 @@ func (d *dialer) resolve(ctx context.Context, env *dialEnv, destination M.Socksa
 	if strategy.HasStrategy() {
 		v4, v6 = strategy.PreferIP4(), strategy.PreferIP6()
 	}
-	ips, err := lookupIP(ctx, env.dns, destination.Fqdn, xdns.IPOption{IPv4Enable: v4, IPv6Enable: v6})
+	ips, _, err := env.dns.LookupIP(ctx, destination.Fqdn, xdns.IPOption{IPv4Enable: v4, IPv6Enable: v6})
 	if (err != nil || len(ips) == 0) && strategy.HasFallback() {
-		ips, err = lookupIP(ctx, env.dns, destination.Fqdn, xdns.IPOption{IPv4Enable: strategy.FallbackIP4(), IPv6Enable: strategy.FallbackIP6()})
+		ips, _, err = env.dns.LookupIP(ctx, destination.Fqdn, xdns.IPOption{IPv4Enable: strategy.FallbackIP4(), IPv6Enable: strategy.FallbackIP6()})
 	}
 	if err != nil {
 		return nil, fmt.Errorf("naive: resolve %s: %w", destination.Fqdn, err)
@@ -254,29 +254,6 @@ func (d *dialer) resolve(ctx context.Context, env *dialEnv, destination M.Socksa
 		return nil, fmt.Errorf("naive: resolve %s: %w", destination.Fqdn, xdns.ErrEmptyResponse)
 	}
 	return ips, nil
-}
-
-// lookupIP asks Xray's DNS, which takes no context, without outliving the caller's.
-func lookupIP(ctx context.Context, c xdns.Client, domain string, option xdns.IPOption) ([]net.IP, error) {
-	if ctx.Done() == nil {
-		ips, _, err := c.LookupIP(domain, option)
-		return ips, err
-	}
-	type result struct {
-		ips []net.IP
-		err error
-	}
-	out := make(chan result, 1)
-	go func() {
-		ips, _, err := c.LookupIP(domain, option)
-		out <- result{ips, err}
-	}()
-	select {
-	case r := <-out:
-		return r.ips, r.err
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
 }
 
 // udpConn is a connected UDP socket that cronet can take over: sing's CastReader finds the *net.UDPConn through

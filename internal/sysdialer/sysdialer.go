@@ -12,9 +12,9 @@ package sysdialer
 import (
 	"sync/atomic"
 
+	"github.com/xtls/xray-core/app/dns/types"
+	"github.com/xtls/xray-core/app/outbound"
 	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/dns"
-	"github.com/xtls/xray-core/features/outbound"
 	"github.com/xtls/xray-core/transport/internet"
 )
 
@@ -28,10 +28,7 @@ var active atomic.Pointer[session]
 
 // Install records server as the session whose DNS and outbounds direct dials use.
 func Install(server *core.Instance) {
-	s := &session{owner: server}
-	s.dns, _ = server.GetFeature(dns.ClientType()).(dns.Client)
-	s.outbounds, _ = server.GetFeature(outbound.ManagerType()).(outbound.Manager)
-	active.Store(s)
+	active.Store(&session{owner: server, dns: server.DNS, outbounds: server.Outbound})
 	Restore()
 }
 

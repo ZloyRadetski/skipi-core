@@ -17,8 +17,11 @@ import (
 	mdns "github.com/miekg/dns"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
-	xdns "github.com/xtls/xray-core/features/dns"
+	xdns "github.com/xtls/xray-core/app/dns/types"
+	xnet "github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/transport/internet"
+	"github.com/xtls/xray-core/transport/internet/stat"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -193,12 +196,18 @@ func (p *pool) size() int {
 	return len(p.engines)
 }
 
+// chainDialer is the way of an outbound to its next hop (see parentDialer). Tests replace it.
+type chainDialer interface {
+	Dial(ctx context.Context, dest xnet.Destination) (stat.Connection, error)
+	SetOutboundGateway(ctx context.Context, ob *session.Outbound)
+}
+
 // dialEnv is the part of a running Xray instance an engine reaches: the instance's DNS and the outbound handler's
 // dialer (the way into a dialerProxy chain). It is swapped for the newest one whenever a stream starts, so an
 // engine that outlives its instance never dials through a closed one.
 type dialEnv struct {
 	dns    xdns.Client
-	dialer internet.Dialer
+	dialer chainDialer
 }
 
 type engine struct {

@@ -7,19 +7,18 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/xtls/xray-core/core"
-	corestats "github.com/xtls/xray-core/features/stats"
-	coreserial "github.com/xtls/xray-core/infra/conf/serial"
 
 	"github.com/ZloyRadetski/skipi-core/internal/connlog"
 	"github.com/ZloyRadetski/skipi-core/internal/lifecycle"
 	"github.com/ZloyRadetski/skipi-core/internal/runtimetuning"
 	"github.com/ZloyRadetski/skipi-core/internal/sysdialer"
+	"github.com/ZloyRadetski/skipi-core/internal/trafficstats"
+	"github.com/ZloyRadetski/skipi-core/internal/xrayconfig"
 	"github.com/ZloyRadetski/skipi-core/internal/xraylog"
 )
 
@@ -33,7 +32,7 @@ type CoreController struct {
 	abandonedStarts    map[uint64]struct{}
 	stop               *lifecycle.StopOp
 	instance           coreInstance
-	statsManager       corestats.Manager
+	statsManager       trafficstats.Counters
 	trafficStatsTotals map[string]int64
 	callback           CoreCallbackHandler
 	isRunning          atomic.Bool                 // readable without c.mu, which a slow start or stop holds
@@ -80,9 +79,7 @@ type coreInstance interface {
 
 // Seams for the slow Xray calls. Production behaviour is the real config loader, core.New and Start.
 var (
-	loadXrayConfig = func(configJSON string) (*core.Config, error) {
-		return coreserial.LoadJSONConfig(strings.NewReader(configJSON))
-	}
+	loadXrayConfig     = xrayconfig.Load
 	createCoreInstance = func(config *core.Config) (coreInstance, error) {
 		inst, err := core.New(config)
 		if err != nil {
@@ -254,15 +251,11 @@ func (c *CoreController) runStart(myGen uint64, load func() (*core.Config, error
 
 	// Every session counts connections from zero.
 	connLog := connlog.New(c.connLogEnabled.Load())
-	var statsManager corestats.Manager
+	var statsManager trafficstats.Counters
 	if real, ok := server.(*core.Instance); ok {
 		connlog.Install(real, connLog)
 		sysdialer.Install(real)
-		if mgr := real.GetFeature(corestats.ManagerType()); mgr != nil {
-			if sm, ok := mgr.(corestats.Manager); ok {
-				statsManager = sm
-			}
-		}
+		statsManager = real.Stats
 	}
 
 	if err := startCoreInstance(server); err != nil {

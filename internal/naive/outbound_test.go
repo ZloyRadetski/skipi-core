@@ -4,29 +4,28 @@
 package naive
 
 import (
-	"sync/atomic"
 	"context"
 	"errors"
 	"io"
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	M "github.com/sagernet/sing/common/metadata"
+	"github.com/xtls/xray-core/app/policy"
 	"github.com/xtls/xray-core/common/buf"
 	xnet "github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/features/policy"
-	"github.com/xtls/xray-core/transport"
-	"github.com/xtls/xray-core/transport/pipe"
 )
 
 // testHandler is a handler on a pool of its own, with the default policy and a DNS table.
 func testHandler(t *testing.T, cfg *Config, p *pool) *Handler {
 	t.Helper()
-	h := newHandler(cfg, nil, &fakeDNS{}, policy.DefaultManager{}, p)
+	h := newHandler(cfg, nil, &fakeDNS{}, new(policy.Instance), nil, p)
 	t.Cleanup(func() { _ = h.Close() })
 	return h
 }
@@ -36,13 +35,13 @@ func testHandler(t *testing.T, cfg *Config, p *pool) *Handler {
 type testLink struct {
 	up   *pipe.Writer
 	down *pipe.Reader
-	link *transport.Link
+	link *buf.Link
 }
 
 func newTestLink() *testLink {
 	ur, uw := pipe.New(pipe.WithSizeLimit(1 << 20))
 	dr, dw := pipe.New(pipe.WithSizeLimit(1 << 20))
-	return &testLink{up: uw, down: dr, link: &transport.Link{Reader: ur, Writer: dw}}
+	return &testLink{up: uw, down: dr, link: &buf.Link{Reader: ur, Writer: dw}}
 }
 
 func processCtx(target xnet.Destination) context.Context {
@@ -59,7 +58,7 @@ func TestProcessRefusesUDP(t *testing.T) {
 	p.start = f.start
 	h := testHandler(t, testConfig("naive.example.com"), p)
 	target := xnet.UDPDestination(xnet.ParseAddress("192.0.2.1"), 53)
-	err := h.Process(processCtx(target), newTestLink().link, nil)
+	err := h.Process(processCtx(target), newTestLink().link)
 	if err == nil || !strings.Contains(err.Error(), "naive: UDP is not supported") {
 		t.Fatalf("err = %v, want the UDP refusal", err)
 	}
@@ -71,7 +70,7 @@ func TestProcessRefusesUDP(t *testing.T) {
 func TestProcessNeedsATarget(t *testing.T) {
 	p, f, _ := newTestPool(t)
 	h := testHandler(t, testConfig("naive.example.com"), p)
-	err := h.Process(processCtx(xnet.Destination{}), newTestLink().link, nil)
+	err := h.Process(processCtx(xnet.Destination{}), newTestLink().link)
 	if err == nil || !strings.Contains(err.Error(), "target") {
 		t.Fatalf("err = %v", err)
 	}
@@ -93,7 +92,7 @@ func TestProcessRelaysBothWays(t *testing.T) {
 	l := newTestLink()
 
 	done := make(chan error, 1)
-	go func() { done <- h.Process(processCtx(tcpTarget("example.org", 80)), l.link, nil) }()
+	go func() { done <- h.Process(processCtx(tcpTarget("example.org", 80)), l.link) }()
 
 	// The origin side: read the request, answer, close.
 	go func() {
@@ -148,7 +147,7 @@ func TestProcessPassesIPTargetsAsAddresses(t *testing.T) {
 		return nil, errors.New("stop here")
 	}
 	h := testHandler(t, testConfig("naive.example.com"), p)
-	_ = h.Process(processCtx(tcpTarget("198.51.100.9", 8080)), newTestLink().link, nil)
+	_ = h.Process(processCtx(tcpTarget("198.51.100.9", 8080)), newTestLink().link)
 	if gotDest.IsFqdn() || gotDest.Addr.String() != "198.51.100.9" || gotDest.Port != 8080 {
 		t.Fatalf("destination = %v", gotDest)
 	}
@@ -160,7 +159,7 @@ func TestProcessReportsAStreamThatCannotBeOpened(t *testing.T) {
 		return nil, errors.New("407 proxy authentication required")
 	}
 	h := testHandler(t, testConfig("naive.example.com"), p)
-	err := h.Process(processCtx(tcpTarget("example.org", 80)), newTestLink().link, nil)
+	err := h.Process(processCtx(tcpTarget("example.org", 80)), newTestLink().link)
 	if err == nil || !strings.Contains(err.Error(), "407") {
 		t.Fatalf("err = %v, want the cause", err)
 	}
@@ -170,7 +169,7 @@ func TestProcessReportsAnEngineThatCannotStart(t *testing.T) {
 	p, f, _ := newTestPool(t)
 	f.err = errors.New("naive: libcronet.dll not found at C:\\app\\libcronet.dll")
 	h := testHandler(t, testConfig("naive.example.com"), p)
-	err := h.Process(processCtx(tcpTarget("example.org", 80)), newTestLink().link, nil)
+	err := h.Process(processCtx(tcpTarget("example.org", 80)), newTestLink().link)
 	if err == nil || !strings.Contains(err.Error(), "libcronet.dll not found") {
 		t.Fatalf("err = %v", err)
 	}
@@ -186,7 +185,7 @@ func TestProcessEndsWhenTheContextIsCancelled(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(processCtx(tcpTarget("example.org", 80)))
 	done := make(chan error, 1)
-	go func() { done <- h.Process(ctx, l.link, nil) }()
+	go func() { done <- h.Process(ctx, l.link) }()
 	time.Sleep(50 * time.Millisecond)
 	cancel()
 	select {
@@ -208,7 +207,7 @@ func TestProcessReusesTheEngine(t *testing.T) {
 	}
 	h := testHandler(t, testConfig("naive.example.com"), p)
 	for range 3 {
-		_ = h.Process(processCtx(tcpTarget("example.org", 80)), newTestLink().link, nil)
+		_ = h.Process(processCtx(tcpTarget("example.org", 80)), newTestLink().link)
 	}
 	if f.started() != 1 {
 		t.Fatalf("started = %d, want 1", f.started())
@@ -220,9 +219,10 @@ func TestProcessAttachesItsDialer(t *testing.T) {
 	f.dial = func(ctx context.Context, network string, dest M.Socksaddr) (net.Conn, error) {
 		return nil, errors.New("closed")
 	}
-	h := testHandler(t, testConfig("naive.example.com"), p)
 	chain := &fakeChain{}
-	_ = h.Process(processCtx(tcpTarget("example.org", 80)), newTestLink().link, chain)
+	h := newHandler(testConfig("naive.example.com"), nil, &fakeDNS{}, new(policy.Instance), chain, p)
+	t.Cleanup(func() { _ = h.Close() })
+	_ = h.Process(processCtx(tcpTarget("example.org", 80)), newTestLink().link)
 	env := h.lease.engine.env.Load()
 	if env == nil || env.dialer != chain || env.dns == nil {
 		t.Fatalf("environment = %+v, want the handler's dialer and DNS", env)
@@ -234,8 +234,8 @@ func TestHandlerCloseReleasesTheEngine(t *testing.T) {
 	f.dial = func(ctx context.Context, network string, dest M.Socksaddr) (net.Conn, error) {
 		return nil, errors.New("closed")
 	}
-	h := newHandler(testConfig("naive.example.com"), nil, &fakeDNS{}, policy.DefaultManager{}, p)
-	_ = h.Process(processCtx(tcpTarget("example.org", 80)), newTestLink().link, nil)
+	h := newHandler(testConfig("naive.example.com"), nil, &fakeDNS{}, new(policy.Instance), nil, p)
+	_ = h.Process(processCtx(tcpTarget("example.org", 80)), newTestLink().link)
 	if err := h.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -249,7 +249,7 @@ func TestHandlerCloseReleasesTheEngine(t *testing.T) {
 		t.Fatal("engine not closed after its last handler went away and the idle time passed")
 	}
 	// A handler that is closed refuses new streams.
-	err := h.Process(processCtx(tcpTarget("example.org", 80)), newTestLink().link, nil)
+	err := h.Process(processCtx(tcpTarget("example.org", 80)), newTestLink().link)
 	if err == nil {
 		t.Fatal("Process on a closed handler succeeded")
 	}
@@ -262,8 +262,8 @@ func TestHandlersOfOneConfigShareAnEngine(t *testing.T) {
 	}
 	a := testHandler(t, testConfig("naive.example.com"), p)
 	b := testHandler(t, testConfig("naive.example.com"), p)
-	_ = a.Process(processCtx(tcpTarget("example.org", 80)), newTestLink().link, nil)
-	_ = b.Process(processCtx(tcpTarget("example.org", 80)), newTestLink().link, nil)
+	_ = a.Process(processCtx(tcpTarget("example.org", 80)), newTestLink().link)
+	_ = b.Process(processCtx(tcpTarget("example.org", 80)), newTestLink().link)
 	if f.started() != 1 {
 		t.Fatalf("started = %d, want 1", f.started())
 	}
@@ -285,7 +285,7 @@ func TestConcurrentProcessCallsOnOneHandler(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			_ = h.Process(processCtx(tcpTarget("example.org", 80)), newTestLink().link, nil)
+			_ = h.Process(processCtx(tcpTarget("example.org", 80)), newTestLink().link)
 		}()
 	}
 	wg.Wait()
@@ -297,7 +297,7 @@ func TestConcurrentProcessCallsOnOneHandler(t *testing.T) {
 func TestProcessWithoutOutboundsReturnsTheNoTargetError(t *testing.T) {
 	p, f, _ := newTestPool(t)
 	h := testHandler(t, testConfig("naive.example.com"), p)
-	err := h.Process(context.Background(), newTestLink().link, nil)
+	err := h.Process(context.Background(), newTestLink().link)
 	if !errors.Is(err, errNoTarget) {
 		t.Fatalf("err = %v, want %v", err, errNoTarget)
 	}
@@ -395,7 +395,7 @@ func TestProcessDeliversALargeResponseIntact(t *testing.T) {
 	h := testHandler(t, testConfig("naive.example.com"), p)
 	l := newTestLink()
 	done := make(chan error, 1)
-	go func() { done <- h.Process(processCtx(tcpTarget("example.org", 80)), l.link, nil) }()
+	go func() { done <- h.Process(processCtx(tcpTarget("example.org", 80)), l.link) }()
 
 	pos := 0
 	for pos < size {
@@ -497,7 +497,7 @@ func TestProcessGivesTheLargeReadBufferBack(t *testing.T) {
 	h := testHandler(t, testConfig("naive.example.com"), p)
 	l := newTestLink()
 	done := make(chan error, 1)
-	go func() { done <- h.Process(processCtx(tcpTarget("example.org", 80)), l.link, nil) }()
+	go func() { done <- h.Process(processCtx(tcpTarget("example.org", 80)), l.link) }()
 	pos := 0
 	for pos < size {
 		mb, err := l.down.ReadMultiBuffer()

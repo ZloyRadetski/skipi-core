@@ -15,7 +15,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	coreapplog "github.com/xtls/xray-core/app/log"
 	corecommlog "github.com/xtls/xray-core/common/log"
 	"github.com/xtls/xray-core/core"
 )
@@ -224,10 +223,8 @@ var active atomic.Pointer[handler]
 // Install puts the handler in front of the log instance of server.
 func Install(server *core.Instance, l *Log) {
 	h := &handler{log: l}
-	if feature := server.GetFeature((*coreapplog.Instance)(nil)); feature != nil {
-		if inner, ok := feature.(corecommlog.Handler); ok {
-			h.inner = inner
-		}
+	if server.Logger != nil {
+		h.inner = server.Logger
 	}
 	active.Store(h)
 	corecommlog.RegisterHandler(h)

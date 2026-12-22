@@ -31,12 +31,8 @@ func RewriteOutboundToSocks(rawJSON string, socksPort int) string {
 				"tag":      tag,
 				"protocol": "socks",
 				"settings": map[string]any{
-					"servers": []any{
-						map[string]any{
-							"address": "127.0.0.1",
-							"port":    socksPort,
-						},
-					},
+					"address": "127.0.0.1",
+					"port":    socksPort,
 				},
 			}
 			modified = true

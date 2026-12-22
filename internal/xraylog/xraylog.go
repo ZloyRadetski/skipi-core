@@ -42,11 +42,8 @@ var registerConsoleLogHandlerOnce sync.Once
 // registry, so the writer is registered exactly once per process however often this is called.
 func RegisterConsoleHandler() {
 	registerConsoleLogHandlerOnce.Do(func() {
-		_ = coreapplog.RegisterHandlerCreator(
-			coreapplog.LogType_Console,
-			func(lt coreapplog.LogType, options coreapplog.HandlerCreatorOptions) (corecommlog.Handler, error) {
-				return corecommlog.NewLogger(createStdoutLogWriter()), nil
-			},
-		)
+		coreapplog.HandlerCreators[coreapplog.LogType_Console] = func(coreapplog.LogType, coreapplog.HandlerCreatorOptions) (corecommlog.Handler, error) {
+			return corecommlog.NewLogger(createStdoutLogWriter()), nil
+		}
 	})
 }

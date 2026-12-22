@@ -44,6 +44,11 @@ func secureAwgBridge(xrayJSON, awgJSON string, port int) (string, string, error)
 			continue
 		}
 		s, _ := o["settings"].(map[string]any)
+		if s != nil && isLoopbackHost(s["address"]) && samePort(s["port"], port) {
+			s["user"], s["pass"] = user, pass
+			continue
+		}
+		// The server list of configs written for Xray before 26.12.
 		servers, _ := s["servers"].([]any)
 		for _, sv := range servers {
 			server, _ := sv.(map[string]any)

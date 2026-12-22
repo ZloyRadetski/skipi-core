@@ -27,24 +27,29 @@ import (
 	"sync"
 
 	M "github.com/sagernet/sing/common/metadata"
+	"github.com/xtls/xray-core/app/dns/types"
+	"github.com/xtls/xray-core/app/policy"
+	proxyman "github.com/xtls/xray-core/app/proxyman/outbound"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	xerrors "github.com/xtls/xray-core/common/errors"
 	xnet "github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/signal"
 	"github.com/xtls/xray-core/common/task"
 	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/dns"
-	"github.com/xtls/xray-core/features/policy"
-	"github.com/xtls/xray-core/features/stats"
-	"github.com/xtls/xray-core/transport"
+	"github.com/xtls/xray-core/proxy"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/stat"
+	"google.golang.org/protobuf/proto"
 )
 
 func init() {
-	common.Must(common.RegisterConfig((*Config)(nil), createHandler))
+	core.ProxyOutbounds[serial.GetMessageType((*Config)(nil))] = core.ProxyOutboundCreator{
+		NewConfig: func() proto.Message { return new(Config) },
+		Build:     createHandler,
+	}
 }
 
 // Handler is the outbound proxy of one naive server.
@@ -53,53 +58,67 @@ type Handler struct {
 	sockopt         *internet.SocketConfig
 	usesDialerProxy bool
 
-	dns    dns.Client
-	policy policy.Manager
+	policy *policy.Instance
 	lease  *lease
+	env    *dialEnv
 
-	envOnce sync.Once
-	env     *dialEnv
-
-	// Per-outbound traffic counters (outbound>>>TAG>>>traffic>>>uplink/downlink), resolved once on the first stream.
-	instance    *core.Instance
-	counterOnce sync.Once
-	uplink      stats.Counter
-	downlink    stats.Counter
+	// parent is the outbound this handler belongs to: its traffic counters (outbound>>>TAG>>>traffic>>>uplink and
+	// downlink, there when the policy asks for them) and its way to dial. Nil in tests.
+	parent *proxyman.Handler
 }
 
 var (
 	_ common.Closable = (*Handler)(nil)
+	_ proxy.Outbound  = (*Handler)(nil)
 
 	errNoTarget = errors.New("naive: target not specified")
 	errUDP      = errors.New("naive: UDP is not supported")
 )
 
-// createHandler builds the handler of an outbound; the core's features it needs arrive when they exist.
-func createHandler(ctx context.Context, config interface{}) (interface{}, error) {
-	h := &Handler{config: config.(*Config), instance: core.FromContext(ctx)}
-	if stream, ok := session.StreamSettingsFromContext(ctx).(*internet.MemoryStreamConfig); ok && stream != nil {
-		h.sockopt = stream.SocketSettings
+// createHandler builds the handler of an outbound.
+func createHandler(ctx context.Context, config proto.Message) (proxy.Outbound, error) {
+	instance := core.FromContext(ctx)
+	parent := proxyman.FromContext(ctx)
+	if instance == nil || parent == nil {
+		return nil, errors.New("naive: the handler can only be created as an outbound of an instance")
 	}
-	if err := core.RequireFeatures(ctx, func(d dns.Client, pm policy.Manager) error {
-		h.init(d, pm, defaultPool)
-		return nil
-	}); err != nil {
-		return nil, err
-	}
+	h := newHandler(config.(*Config), parent.StreamSettings.SocketSettings, instance.DNS, instance.Policy,
+		&parentDialer{parent}, defaultPool)
+	h.parent = parent
 	return h, nil
 }
 
 // newHandler is createHandler with its dependencies given.
-func newHandler(config *Config, sockopt *internet.SocketConfig, d dns.Client, pm policy.Manager, p *pool) *Handler {
-	h := &Handler{config: config, sockopt: sockopt}
-	h.init(d, pm, p)
-	return h
+func newHandler(config *Config, sockopt *internet.SocketConfig, d dns.Client, pm *policy.Instance, chain chainDialer, p *pool) *Handler {
+	return &Handler{
+		config:          config,
+		sockopt:         sockopt,
+		usesDialerProxy: sockopt.GetDialerProxy() != "",
+		policy:          pm,
+		lease:           p.acquire(makeKey(config, sockopt), config, sockopt),
+		env:             &dialEnv{dns: d, dialer: chain},
+	}
 }
 
-func (h *Handler) init(d dns.Client, pm policy.Manager, p *pool) {
-	h.dns, h.policy = d, pm
-	h.usesDialerProxy = h.sockopt.GetDialerProxy() != ""
-	h.lease = p.acquire(makeKey(h.config, h.sockopt), h.config, h.sockopt)
+// parentDialer dials through the outbound a handler belongs to and counts the bytes of what it dials.
+type parentDialer struct{ parent *proxyman.Handler }
+
+func (d *parentDialer) SetOutboundGateway(ctx context.Context, ob *session.Outbound) {
+	d.parent.SetOutboundGateway(ctx, ob)
+}
+
+func (d *parentDialer) Dial(ctx context.Context, dest xnet.Destination) (stat.Connection, error) {
+	var conn stat.Connection
+	var err error
+	if dest.Network == xnet.Network_UDP {
+		conn, err = d.parent.StreamSettings.FinalMask.DialUDP(ctx, dest)
+	} else {
+		conn, err = d.parent.Transport.Dial(ctx, dest)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return d.parent.WrapStatConn(conn), nil
 }
 
 // Close drops the handler's hold on its engine; the engine itself goes after the idle time. Streams in flight finish.
@@ -115,7 +134,7 @@ func (h *Handler) Close() error {
 // There is no half-close: the stream cronet gives has no way to end only the upload. When the client has sent
 // everything, the response gets the policy's DownlinkOnly time to finish, as with Xray's other outbounds that cannot
 // half-close (HTTP).
-func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer internet.Dialer) error {
+func (h *Handler) Process(ctx context.Context, link *buf.Link) error {
 	outbounds := session.OutboundsFromContext(ctx)
 	if len(outbounds) == 0 {
 		return errNoTarget
@@ -133,7 +152,6 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 		return errors.New("naive: the outbound is not ready")
 	}
 
-	h.envOnce.Do(func() { h.env = &dialEnv{dns: h.dns, dialer: dialer} })
 	cl, done, err := h.lease.use(ctx, h.env)
 	if err != nil {
 		return xerrors.New("failed to start the naive engine").Base(err)
@@ -145,29 +163,17 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 		return xerrors.New("failed to open a naive stream to ", ob.Target).Base(err)
 	}
 	defer conn.Close()
-	if !h.usesDialerProxy {
-		// With a dialerProxy the outbound's own Dial already counts the bytes on the wire to the next hop, so
-		// counting the stream as well would count the traffic twice.
-		h.counterOnce.Do(func() { h.uplink, h.downlink = h.trafficCounters(ob.Tag) })
-		if h.uplink != nil || h.downlink != nil {
-			conn = &stat.CounterConnection{Connection: conn, ReadCounter: h.downlink, WriteCounter: h.uplink}
-		}
+	if !h.usesDialerProxy && h.parent != nil {
+		// With a dialerProxy the bytes on the wire to the next hop are counted (see parentDialer), so counting the
+		// stream as well would count the traffic twice. Without one the stream is all there is to count: the
+		// sockets to the server belong to cronet.
+		conn = h.parent.WrapStatConn(conn)
 	}
 	xerrors.LogInfo(ctx, "naive stream opened to ", ob.Target, " through ", h.config.Address)
 
 	sessionPolicy := h.policy.ForLevel(0)
-	var newCtx context.Context
-	var newCancel context.CancelFunc
-	if session.TimeoutOnlyFromContext(ctx) {
-		newCtx, newCancel = context.WithCancel(context.Background())
-	}
 	ctx, cancel := context.WithCancel(ctx)
-	timer := signal.CancelAfterInactivity(ctx, func() {
-		cancel()
-		if newCancel != nil {
-			newCancel()
-		}
-	}, sessionPolicy.Timeouts.ConnectionIdle)
+	timer := signal.CancelAfterInactivity(ctx, cancel, sessionPolicy.Timeouts.ConnectionIdle)
 
 	requestDone := func() error {
 		defer timer.SetTimeout(sessionPolicy.Timeouts.DownlinkOnly)
@@ -179,9 +185,6 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 		// Here, on the goroutine that reads: the large buffer goes back only when no read can use it.
 		defer reader.release()
 		return buf.Copy(reader, link.Writer, buf.UpdateActivity(timer))
-	}
-	if newCtx != nil {
-		ctx = newCtx
 	}
 
 	responseDonePost := task.OnSuccess(responseDone, task.Close(link.Writer))
@@ -266,30 +269,4 @@ func socksaddr(dest xnet.Destination) M.Socksaddr {
 	}
 	addr, _ := netip.AddrFromSlice(dest.Address.IP())
 	return M.SocksaddrFrom(addr.Unmap(), uint16(dest.Port))
-}
-
-// trafficCounters returns the counters Xray's own outbounds count into, as app/proxyman/outbound does for the
-// connections it dials: only when the policy asks for them and the stats feature exists. The stream carries the
-// payload (what the app sends and receives); the bytes on the wire to the server are not visible, they belong to cronet.
-func (h *Handler) trafficCounters(tag string) (uplink, downlink stats.Counter) {
-	if tag == "" || h.instance == nil {
-		return nil, nil
-	}
-	pm, _ := h.instance.GetFeature(policy.ManagerType()).(policy.Manager)
-	sm, _ := h.instance.GetFeature(stats.ManagerType()).(stats.Manager)
-	if pm == nil || sm == nil {
-		return nil, nil
-	}
-	system := pm.ForSystem().Stats
-	if system.OutboundUplink {
-		if c, _ := sm.GetOrRegisterCounter("outbound>>>" + tag + ">>>traffic>>>uplink"); c != nil {
-			uplink = c
-		}
-	}
-	if system.OutboundDownlink {
-		if c, _ := sm.GetOrRegisterCounter("outbound>>>" + tag + ">>>traffic>>>downlink"); c != nil {
-			downlink = c
-		}
-	}
-	return uplink, downlink
 }

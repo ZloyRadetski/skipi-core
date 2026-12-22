@@ -1,9 +1,9 @@
 --- a/app/observatory/observer.go
 +++ b/app/observatory/observer.go
-@@ -33,13 +33,26 @@
- 	status     []*OutboundStatus
+@@ -27,13 +27,26 @@
  
- 	finished *done.Instance
+ 	statusLock sync.Mutex
+ 	status     []*OutboundStatus
 +	// asked holds one token once the results were read after the last round began.
 +	asked chan struct{}
  
@@ -27,19 +27,19 @@
 +	return &ObservationResult{Status: status}, nil
  }
  
- func (o *Observer) Type() interface{} {
-@@ -94,6 +107,7 @@
+ func (o *Observer) Start() error {
+@@ -87,6 +100,7 @@
+ 					return
  				}
- 				time.Sleep(sleepTime)
  			}
 +			o.waitUntilAsked()
  			continue
  		}
  
-@@ -115,6 +129,16 @@
- 			}
+@@ -110,6 +124,16 @@
+ 		if !o.sleep(sleepTime) {
+ 			return
  		}
- 		time.Sleep(sleepTime)
 +		o.waitUntilAsked()
 +	}
 +}
@@ -49,36 +49,14 @@
 +func (o *Observer) waitUntilAsked() {
 +	select {
 +	case <-o.asked:
-+	case <-o.finished.Wait():
++	case <-o.ctx.Done():
  	}
  }
  
-@@ -162,6 +186,8 @@
- 			return connection, nil
- 		},
- 		TLSHandshakeTimeout: time.Second * 5,
-+		// The transport lives for this one request: a kept-alive connection would stay open through the outbound.
-+		DisableKeepAlives: true,
- 	}
- 	httpClient := &http.Client{
- 		Transport: &httpTransport,
-@@ -243,12 +269,17 @@
- 	if err != nil {
- 		return nil, errors.New("Cannot get depended features").Base(err)
- 	}
-+	return newObserver(ctx, config, outboundManager, dispatcher), nil
-+}
-+
-+func newObserver(ctx context.Context, config *Config, ohm outbound.Manager, dispatcher routing.Dispatcher) *Observer {
- 	return &Observer{
- 		config:     config,
- 		ctx:        ctx,
--		ohm:        outboundManager,
-+		ohm:        ohm,
+@@ -227,5 +251,6 @@
+ 		cancel:     cancel,
+ 		ohm:        outboundManager,
  		dispatcher: dispatcher,
--	}, nil
 +		asked:      make(chan struct{}, 1),
-+	}
+ 	}
  }
- 
- func init() {

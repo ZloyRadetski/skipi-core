@@ -9,7 +9,6 @@ import (
 
 	proxyman "github.com/xtls/xray-core/app/proxyman/outbound"
 	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/outbound"
 	coreserial "github.com/xtls/xray-core/infra/conf/serial"
 	_ "github.com/xtls/xray-core/main/distro/all"
 )
@@ -30,14 +29,13 @@ func newInstance(t *testing.T, config string) *core.Instance {
 
 func naiveHandlerOf(t *testing.T, inst *core.Instance, tag string) *Handler {
 	t.Helper()
-	manager := inst.GetFeature(outbound.ManagerType()).(*proxyman.Manager)
-	handler := manager.GetHandler(tag)
+	handler := inst.Outbound.GetHandler(tag)
 	if handler == nil {
 		t.Fatalf("no outbound %q", tag)
 	}
-	h, ok := handler.(*proxyman.Handler).GetOutbound().(*Handler)
+	h, ok := handler.(*proxyman.Handler).Proxy.(*Handler)
 	if !ok {
-		t.Fatalf("outbound %q is %T, want the naive handler", tag, handler.(*proxyman.Handler).GetOutbound())
+		t.Fatalf("outbound %q is %T, want the naive handler", tag, handler.(*proxyman.Handler).Proxy)
 	}
 	return h
 }

@@ -12,7 +12,7 @@ import (
 	"time"
 
 	M "github.com/sagernet/sing/common/metadata"
-	"github.com/xtls/xray-core/features/dns"
+	"github.com/xtls/xray-core/app/dns/types"
 )
 
 // fakeDNS is Xray's DNS feature answering from a table and recording every lookup.
@@ -25,13 +25,13 @@ type fakeDNS struct {
 	block   chan struct{} // when set, a lookup waits for it to be closed
 }
 
-func (f *fakeDNS) Type() interface{} { return dns.ClientType() }
-func (f *fakeDNS) Start() error      { return nil }
-func (f *fakeDNS) Close() error      { return nil }
-
-func (f *fakeDNS) LookupIP(domain string, option dns.IPOption) ([]net.IP, uint32, error) {
+func (f *fakeDNS) LookupIP(ctx context.Context, domain string, option dns.IPOption) ([]net.IP, uint32, error) {
 	if f.block != nil {
-		<-f.block
+		select {
+		case <-f.block:
+		case <-ctx.Done():
+			return nil, 0, ctx.Err()
+		}
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()

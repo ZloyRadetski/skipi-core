@@ -12,9 +12,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/app/outbound"
+	"github.com/xtls/xray-core/app/routing"
 	v2net "github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/features/outbound"
-	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/transport/internet/tagged"
 )
 
@@ -78,7 +78,7 @@ func TestProbingRestsWhileNoConnectionAsksForAMember(t *testing.T) {
 	}
 
 	const interval = 20 * time.Millisecond
-	observer := newObserver(context.Background(), &Config{
+	observer := New(context.Background(), &Config{
 		SubjectSelector:   []string{"member"},
 		ProbeUrl:          server.URL,
 		ProbeInterval:     int64(interval),

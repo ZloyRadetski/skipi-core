@@ -21,11 +21,11 @@ import (
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/core"
-	coreserial "github.com/xtls/xray-core/infra/conf/serial"
 
 	"github.com/ZloyRadetski/skipi-core/internal/connlog"
 	"github.com/ZloyRadetski/skipi-core/internal/lifecycle"
 	"github.com/ZloyRadetski/skipi-core/internal/sysdialer"
+	"github.com/ZloyRadetski/skipi-core/internal/xrayconfig"
 )
 
 // Every probe builds a whole Xray instance. The host decides how many it runs at once, but Core
@@ -252,7 +252,7 @@ func probeOnlyJSON(configJSON string) string {
 // startOutboundTestInstance strips a normal app configuration down to the
 // dispatcher and outbound pieces required by an isolated test instance.
 func startOutboundTestInstance(configJSON string) (*core.Instance, error) {
-	config, err := coreserial.LoadJSONConfig(strings.NewReader(probeOnlyJSON(configJSON)))
+	config, err := xrayconfig.Load(probeOnlyJSON(configJSON))
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse test config: %w", err)
 	}

@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	coreserial "github.com/xtls/xray-core/infra/conf/serial"
 )
 
 // C5: the AmneziaWG SOCKS listener is the exit of the tunnel for anything on the device that can
@@ -189,5 +191,40 @@ func TestSessionGivesTheAwgBridgeCredentials(t *testing.T) {
 	gotXray, gotAwg, err = secureAwgBridge(xray, own, 10809)
 	if err != nil || gotXray != xray || gotAwg != own {
 		t.Fatalf("own credentials: %v\n%s\n%s", err, gotXray, gotAwg)
+	}
+}
+
+// The same for the flat outbound settings, the only ones Xray has since 26.12.
+func TestSessionGivesTheAwgBridgeCredentialsInFlatSettings(t *testing.T) {
+	xray := `{"outbounds":[{"tag":"awg","protocol":"socks","settings":{"address":"127.0.0.1","port":10809}},
+		{"tag":"other","protocol":"socks","settings":{"address":"127.0.0.1","port":2080}}]}`
+	gotXray, gotAwg, err := secureAwgBridge(xray, `{"secretKey":"k"}`, 10809)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cfg struct{ SocksUser, SocksPass string }
+	if err := json.Unmarshal([]byte(gotAwg), &cfg); err != nil || cfg.SocksUser == "" {
+		t.Fatalf("runner config = %s (%v)", gotAwg, err)
+	}
+	var x struct {
+		Outbounds []struct {
+			Settings struct{ User, Pass string }
+		}
+	}
+	if err := json.Unmarshal([]byte(gotXray), &x); err != nil {
+		t.Fatal(err)
+	}
+	if s := x.Outbounds[0].Settings; s.User != cfg.SocksUser || s.Pass != cfg.SocksPass {
+		t.Fatalf("the bridge outbound must carry the runner's credentials: %s", gotXray)
+	}
+	if x.Outbounds[1].Settings.User != "" {
+		t.Fatal("an outbound to another port must stay as it is")
+	}
+}
+
+func TestTheRewrittenAwgOutboundIsAcceptedByXray(t *testing.T) {
+	if _, err := coreserial.LoadJSONConfig(strings.NewReader(
+		RewriteWireguardOutboundToSocks(`{"outbounds":[{"tag":"p","protocol":"wireguard","settings":{}}]}`, 10809))); err != nil {
+		t.Fatal(err)
 	}
 }

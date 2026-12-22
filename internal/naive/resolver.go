@@ -11,7 +11,7 @@ import (
 	"sync/atomic"
 
 	mdns "github.com/miekg/dns"
-	xdns "github.com/xtls/xray-core/features/dns"
+	xdns "github.com/xtls/xray-core/app/dns/types"
 )
 
 // answerTTL is the TTL of the records handed to cronet, which keeps its own cache for that long.
@@ -42,7 +42,7 @@ func newResolver(env *atomic.Pointer[dialEnv]) func(ctx context.Context, request
 			return reply
 		}
 		wantV4 := question.Qtype == mdns.TypeA
-		ips, err := lookupIP(ctx, e.dns, strings.TrimSuffix(question.Name, "."), xdns.IPOption{IPv4Enable: wantV4, IPv6Enable: !wantV4})
+		ips, _, err := e.dns.LookupIP(ctx, strings.TrimSuffix(question.Name, "."), xdns.IPOption{IPv4Enable: wantV4, IPv6Enable: !wantV4})
 		if err != nil && !errors.Is(err, xdns.ErrEmptyResponse) {
 			reply.Rcode = mdns.RcodeServerFailure
 			if rcode := xdns.RCodeFromError(err); rcode != 0 {

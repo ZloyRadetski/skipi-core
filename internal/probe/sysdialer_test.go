@@ -4,6 +4,7 @@
 package probe
 
 import (
+	"context"
 	"strings"
 	"testing"
 
@@ -36,7 +37,7 @@ func TestAProbeLeavesTheRunningSessionsDnsBehindDirectDials(t *testing.T) {
 	}
 	closeProbeInstance(probe)
 
-	ips, err := internet.LookupForIP("session.test", internet.DomainStrategy_USE_IP4, nil)
+	ips, err := internet.LookupForIP(context.Background(), "session.test", internet.DomainStrategy_USE_IP4, nil)
 	if err != nil || len(ips) == 0 || ips[0].String() != "10.1.2.3" {
 		t.Fatalf("after a probe direct dials resolve to %v (%v), want the session DNS answer 10.1.2.3", ips, err)
 	}

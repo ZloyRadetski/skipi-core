@@ -425,7 +425,16 @@ func TestPoolRefcountRaces(t *testing.T) {
 		}()
 	}
 	wg.Wait()
-	for deadline := time.Now().Add(5 * time.Second); p.size() != 0 && time.Now().Before(deadline); {
+	// An engine leaves the pool just before it is closed, so an empty pool alone does not mean all are closed.
+	allClosed := func() bool {
+		for i := range f.started() {
+			if !f.client(i).closed.Load() {
+				return false
+			}
+		}
+		return true
+	}
+	for deadline := time.Now().Add(5 * time.Second); (p.size() != 0 || !allClosed()) && time.Now().Before(deadline); {
 		clock.fire()
 		time.Sleep(time.Millisecond)
 	}

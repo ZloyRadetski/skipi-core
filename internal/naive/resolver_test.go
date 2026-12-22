@@ -11,7 +11,7 @@ import (
 	"testing"
 
 	mdns "github.com/miekg/dns"
-	xdns "github.com/xtls/xray-core/features/dns"
+	xdns "github.com/xtls/xray-core/app/dns/types"
 )
 
 func ask(t *testing.T, env *dialEnv, name string, qtype uint16) *mdns.Msg {
