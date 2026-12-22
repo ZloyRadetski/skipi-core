@@ -36,7 +36,14 @@ if [ "$got" != "$sha" ]; then
   echo "$name.$ext: sha256 $got, want $sha" >&2
   exit 1
 fi
-if [ "$ext" = zip ]; then unzip -qo "$archive" -d "$out"; else tar -xzf "$archive" -C "$out"; fi
+if [ "$ext" = zip ]; then
+  # Python, not unzip: Git Bash on GitHub's Windows runner has no unzip.
+  # python first: on Windows python3 may be the Microsoft Store stub.
+  PYTHON="${PYTHON:-$(command -v python || command -v python3 || echo python3)}"
+  "$PYTHON" -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' "$archive" "$out"
+else
+  tar -xzf "$archive" -C "$out"
+fi
 rm -f "$archive"
 
 binary="$out/$name/sing-box"
