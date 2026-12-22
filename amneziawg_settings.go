@@ -277,12 +277,13 @@ func (s *AmneziaWgSettings) BuildIpcConfig() (string, error) {
 
 	if s.Jc > 0 {
 		b.WriteString(fmt.Sprintf("jc=%d\n", s.Jc))
-	}
-	if s.Jmin > 0 {
-		b.WriteString(fmt.Sprintf("jmin=%d\n", s.Jmin))
-	}
-	if s.Jmax > 0 {
-		b.WriteString(fmt.Sprintf("jmax=%d\n", s.Jmax))
+		// The sizes mean nothing without junk packets, and amneziawg-go refuses a lone jmin.
+		if s.Jmin > 0 {
+			b.WriteString(fmt.Sprintf("jmin=%d\n", s.Jmin))
+		}
+		if s.Jmax > 0 {
+			b.WriteString(fmt.Sprintf("jmax=%d\n", s.Jmax))
+		}
 	}
 	if s.S1 > 0 {
 		b.WriteString(fmt.Sprintf("s1=%d\n", s.S1))

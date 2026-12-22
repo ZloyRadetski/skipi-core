@@ -5,16 +5,16 @@ go 1.27
 toolchain go1.27.4
 
 require (
-	github.com/amnezia-vpn/amneziawg-go/v3 v3.1.20260828
+	github.com/amnezia-vpn/amneziawg-go/v3 v3.1.20261221
 	github.com/apernet/quic-go v0.65.1-0.20261109005002-2895f039137a
-	github.com/ebitengine/purego v0.10.0
+	github.com/ebitengine/purego v0.11.3
 	github.com/godbus/dbus/v5 v5.1.1-0.20230522191255-76236955d466
 	github.com/miekg/dns v1.1.74
-	github.com/sagernet/cronet-go v0.0.0-20261126083600-ccefd17767e7
-	github.com/sagernet/cronet-go/lib/android_386 v0.0.0-20261126082848-2767273ce7ab
-	github.com/sagernet/cronet-go/lib/android_amd64 v0.0.0-20261126082848-2767273ce7ab
-	github.com/sagernet/cronet-go/lib/android_arm v0.0.0-20261126082848-2767273ce7ab
-	github.com/sagernet/cronet-go/lib/android_arm64 v0.0.0-20261126082848-2767273ce7ab
+	github.com/sagernet/cronet-go v0.0.0-20261220010536-a90a3010a4c0
+	github.com/sagernet/cronet-go/lib/android_386 v0.0.0-20261220005646-7dc57d4559d1
+	github.com/sagernet/cronet-go/lib/android_amd64 v0.0.0-20261220005646-7dc57d4559d1
+	github.com/sagernet/cronet-go/lib/android_arm v0.0.0-20261220005646-7dc57d4559d1
+	github.com/sagernet/cronet-go/lib/android_arm64 v0.0.0-20261220005646-7dc57d4559d1
 	github.com/sagernet/sing v0.8.9
 	github.com/vishvananda/netlink v1.3.1
 	github.com/xtls/xray-core v1.260327.1-0.20261222153708-cb0b20ee851d

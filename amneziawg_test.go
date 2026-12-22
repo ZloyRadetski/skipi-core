@@ -507,3 +507,23 @@ func TestAmneziaWg31FlagsAreAcceptedByTheRealRunner(t *testing.T) {
 		}
 	}
 }
+
+// amneziawg-go refuses jmin > jmax since v3.1.20261116, also when jc asks for no junk packets at all.
+func TestAmneziaWgJunkSizesAreIgnoredWithoutJunkPackets(t *testing.T) {
+	settings := &AmneziaWgSettings{
+		SecretKey:  "aGVsbG8gd29ybGQgdGhpcyBpcyBhIHZhbGlkIGtleSE=",
+		Address:    []string{"10.8.0.2/32"},
+		DNSServers: []string{"1.1.1.1"},
+		Jmin:       40,
+		Peers: []*AmneziaWgPeer{{
+			PublicKey:  "YW5vdGhlciB2YWxpZCBrZXkgZm9yIHRlc3Rpbmcgb2s=",
+			Endpoint:   "127.0.0.1:59999",
+			AllowedIPs: []string{"0.0.0.0/0"},
+		}},
+	}
+	runner, err := NewAmneziaWgRunner(settings, 0)
+	if err != nil {
+		t.Fatalf("a config with jmin and no junk packets must start: %v", err)
+	}
+	_ = runner.Stop()
+}

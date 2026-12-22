@@ -18,7 +18,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 # Must be the commit of github.com/sagernet/cronet-go in go.mod; checked below.
-CRONET_GO_COMMIT=ccefd17767e7b91299e0d54a6b1bb0468cf9173f
+CRONET_GO_COMMIT=a90a3010a4c006322fb4feac6058ba3e6588330b
 
 platform="${1:-}"
 out="${2:-}"
