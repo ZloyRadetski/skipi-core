@@ -17,7 +17,7 @@ require (
 	github.com/sagernet/cronet-go/lib/android_arm64 v0.0.0-20261220005646-7dc57d4559d1
 	github.com/sagernet/sing v0.8.9
 	github.com/vishvananda/netlink v1.3.1
-	github.com/xtls/xray-core v1.260327.1-0.20261222153708-cb0b20ee851d
+	github.com/xtls/xray-core v1.260327.1-0.20261231044821-b1ed35bdafa1
 	golang.org/x/mobile v0.0.0-20260820023541-8e8303b9da6c
 	golang.org/x/net v0.65.0
 	golang.org/x/sys v0.51.0
@@ -30,7 +30,6 @@ require (
 	github.com/google/btree v1.1.3 // indirect
 	github.com/google/gopacket v1.1.19 // indirect
 	github.com/google/uuid v1.6.0 // indirect
-	github.com/gorilla/websocket v1.5.4-0.20250319132907-e064f32e3674 // indirect
 	github.com/huin/goupnp v1.2.0 // indirect
 	github.com/jackpal/go-nat-pmp v1.0.2 // indirect
 	github.com/juju/ratelimit v1.0.2 // indirect

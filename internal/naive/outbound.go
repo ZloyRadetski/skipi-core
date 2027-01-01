@@ -129,22 +129,20 @@ func (h *Handler) Close() error {
 	return nil
 }
 
+// Name is the protocol name Xray puts on the session.
+func (h *Handler) Name() string { return protocolName }
+
 // Process opens one stream through the naive server to the target and copies both ways until either side ends.
 //
 // There is no half-close: the stream cronet gives has no way to end only the upload. When the client has sent
 // everything, the response gets the policy's DownlinkOnly time to finish, as with Xray's other outbounds that cannot
 // half-close (HTTP).
 func (h *Handler) Process(ctx context.Context, link *buf.Link) error {
-	outbounds := session.OutboundsFromContext(ctx)
-	if len(outbounds) == 0 {
-		return errNoTarget
-	}
-	ob := outbounds[len(outbounds)-1]
-	if !ob.Target.IsValid() {
+	ob := session.OutboundFromContext(ctx)
+	if ob == nil || !ob.Target.IsValid() {
 		return errNoTarget
 	}
 	ob.Name = protocolName
-	ob.CanSpliceCopy = 3 // the stream is no socket of ours
 	if ob.Target.Network == xnet.Network_UDP {
 		return errUDP
 	}

@@ -93,7 +93,7 @@ func (d *dialer) dialChain(ctx context.Context, env *dialEnv, nw xnet.Network, d
 	}
 	dest := destinationOf(nw, address, destination.Port)
 	// The outbound handler's Dial reads the session's outbound (sendThrough), so there has to be one.
-	ctx = session.ContextWithOutbounds(ctx, []*session.Outbound{{Target: dest, Name: protocolName}})
+	ctx = session.ContextWithOutbound(ctx, &session.Outbound{Target: dest, Name: protocolName})
 	conn, err := env.dialer.Dial(ctx, dest)
 	if err != nil {
 		return nil, err
@@ -219,7 +219,7 @@ func (d *dialer) dialIP(ctx context.Context, env *dialEnv, nw xnet.Network, ip n
 	if env.dialer != nil {
 		env.dialer.SetOutboundGateway(ctx, ob) // sendThrough, when the outbound has one
 	}
-	ctx = session.ContextWithOutbounds(ctx, []*session.Outbound{ob})
+	ctx = session.ContextWithOutbound(ctx, ob)
 	conn, err := internet.DialSystem(ctx, dest, d.sockopt)
 	if err != nil {
 		return nil, err

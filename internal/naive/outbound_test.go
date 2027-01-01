@@ -45,7 +45,7 @@ func newTestLink() *testLink {
 }
 
 func processCtx(target xnet.Destination) context.Context {
-	return session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Target: target}})
+	return session.ContextWithOutbound(context.Background(), &session.Outbound{Target: target})
 }
 
 func tcpTarget(host string, port uint16) xnet.Destination {
