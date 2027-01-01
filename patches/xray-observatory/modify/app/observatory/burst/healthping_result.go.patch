@@ -1,0 +1,16 @@
+--- a/app/observatory/burst/healthping_result.go
++++ b/app/observatory/burst/healthping_result.go
+@@ -69,6 +69,13 @@
+ 	h.rtts[h.idx].value = d
+ }
+ 
++// postpone moves the results forward in time, so that d does not count towards their age.
++func (h *HealthPingRTTS) postpone(d time.Duration) {
++	for _, rtt := range h.rtts {
++		rtt.time = rtt.time.Add(d)
++	}
++}
++
+ func (h *HealthPingRTTS) calcIndex(step int) int {
+ 	idx := h.idx
+ 	idx += step

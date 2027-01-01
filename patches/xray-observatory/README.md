@@ -14,9 +14,18 @@ a round every 15 seconds over up to 16 members, which upstream does in a way tha
   upstream takes care of itself since v26.12.
 
 The metrics page and the observatory API also call `GetObservation`: polling them keeps the probing going.
-The burst observatory is a different prober: SKIPI does not use it and it is not changed.
+
+The burst observatory, the prober behind a leastLoad balancer with settings, gets the same rest:
+
+- `modify/app/observatory/burst/*.patch`
+  - **Probing rests while the balancer is idle**, by the same rule: the next round starts only if the results were read
+    since the last one. The first round always runs.
+  - **The results do not age during the rest.** They expire after two periods, and a member without results counts as
+    dead: after a pause the first connection would go to the fallback although every server works.
+  - **The first connection after a rest starts a check at once**; a round alone spreads its probes over the period.
+- `_add/app/observatory/burst/skipi_probe_test.go`: tests for the three.
 
 ## Updating xray-core
 
-If the patch no longer applies, redo the two changes in `app/observatory/observer.go`. If upstream made one of them,
-drop it here. Test: `GOFLAGS=-modfile=$(go run ./tools/xrayoverlay) go test -race github.com/xtls/xray-core/app/observatory/`
+If a patch no longer applies, redo its changes in `app/observatory/observer.go` or `app/observatory/burst/`. If upstream made one of them,
+drop it here. Test: `GOFLAGS=-modfile=$(go run ./tools/xrayoverlay) go test -race github.com/xtls/xray-core/app/observatory/...`

@@ -1,0 +1,108 @@
+--- a/app/observatory/burst/healthping.go
++++ b/app/observatory/burst/healthping.go
+@@ -31,6 +31,10 @@
+ 	dispatcher    routing.Dispatcher
+ 	access        sync.Mutex
+ 	ticker        *time.Ticker
++	// asked holds one token once the results were read after the last round began.
++	asked chan struct{}
++	// restingSince is when probing stopped for want of connections, zero while it runs; guarded by access.
++	restingSince time.Time
+ 
+ 	Settings *HealthPingSettings
+ 	Results  map[string]*HealthPingRTTS
+@@ -84,6 +88,7 @@
+ 		dispatcher: dispatcher,
+ 		Settings:   settings,
+ 		Results:    nil,
++		asked:      make(chan struct{}, 1),
+ 	}
+ }
+ 
+@@ -96,15 +101,16 @@
+ 	ticker := time.NewTicker(interval)
+ 	h.ticker = ticker
+ 
+-	// init run to get a fast check result
+-	go func() {
++	// a run without waiting for the round, to get a fast check result
++	checkNow := func() {
+ 		tags, err := selector()
+ 		if err != nil {
+ 			errors.LogWarning(h.ctx, "error select outbounds for initial health check: ", err)
+ 			return
+ 		}
+ 		h.Check(tags)
+-	}()
++	}
++	go checkNow()
+ 
+ 	go func() {
+ 		for {
+@@ -127,14 +133,65 @@
+ 			}()
+ 			select {
+ 			case <-ticker.C:
+-				continue
+ 			case <-h.ctx.Done():
+ 				return
+ 			}
++			rested, ok := h.waitUntilAsked()
++			if !ok {
++				return
++			}
++			if rested {
++				ticker.Reset(interval)
++				go checkNow()
++			}
+ 		}
+ 	}()
+ }
+ 
++// waitUntilAsked holds the next round back until a balancer has read the results, that is, until it routed a
++// connection. Probing members nobody is using only costs traffic and battery.
++func (h *HealthPing) waitUntilAsked() (rested, ok bool) {
++	select {
++	case <-h.asked:
++		return false, true
++	default:
++	}
++	h.access.Lock()
++	h.restingSince = time.Now()
++	h.access.Unlock()
++	select {
++	case <-h.asked:
++	case <-h.ctx.Done():
++		return true, false
++	}
++	h.access.Lock()
++	defer h.access.Unlock()
++	h.endRest()
++	return true, true
++}
++
++// noteAsked tells the scheduler that a balancer reads the results; the caller holds access.
++func (h *HealthPing) noteAsked() {
++	h.endRest()
++	select {
++	case h.asked <- struct{}{}:
++	default:
++	}
++}
++
++// endRest leaves the rest out of the age of the results: they expire, and a member without any counts as dead. The
++// caller holds access.
++func (h *HealthPing) endRest() {
++	if h.restingSince.IsZero() {
++		return
++	}
++	rest := time.Since(h.restingSince)
++	for _, result := range h.Results {
++		result.postpone(rest)
++	}
++	h.restingSince = time.Time{}
++}
++
+ // StopScheduler implements the HealthChecker
+ func (h *HealthPing) StopScheduler() {
+ 	if h.ticker != nil {

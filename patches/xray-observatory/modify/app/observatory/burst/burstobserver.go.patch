@@ -1,0 +1,10 @@
+--- a/app/observatory/burst/burstobserver.go
++++ b/app/observatory/burst/burstobserver.go
+@@ -35,6 +35,7 @@
+ 	var result []*observatory.OutboundStatus
+ 	o.hp.access.Lock()
+ 	defer o.hp.access.Unlock()
++	o.hp.noteAsked()
+ 	for name, value := range o.hp.Results {
+ 		status := observatory.OutboundStatus{
+ 			Alive:           value.getStatistics().All != value.getStatistics().Fail,
