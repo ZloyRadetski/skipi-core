@@ -17,10 +17,12 @@ import (
 	"sync"
 	"time"
 
+	"github.com/xtls/xray-core/app/proxyman"
 	corenet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/core"
+	"github.com/xtls/xray-core/transport/internet"
 
 	"github.com/ZloyRadetski/skipi-core/internal/connlog"
 	"github.com/ZloyRadetski/skipi-core/internal/lifecycle"
@@ -268,6 +270,9 @@ func startOutboundTestInstance(configJSON string) (*core.Instance, error) {
 		}
 	}
 	config.App = essentialApps
+	if sysdialer.Running() {
+		resolveServersBySession(config)
+	}
 
 	server, err := core.New(config)
 	if err != nil {
@@ -281,6 +286,34 @@ func startOutboundTestInstance(configJSON string) (*core.Instance, error) {
 		return nil, fmt.Errorf("failed to start test instance: %w", err)
 	}
 	return server, nil
+}
+
+// resolveServersBySession makes the probed outbounds look their servers up in the running session's DNS. The
+// system resolver's queries go into the session's TUN, which may answer with a FakeDNS address or with the one
+// meant for the tunnel's exit. A name the session cannot resolve still goes to the system.
+func resolveServersBySession(config *core.Config) {
+	for _, handler := range config.Outbound {
+		settings, err := handler.SenderSettings.GetInstance()
+		if err != nil {
+			continue
+		}
+		sender, ok := settings.(*proxyman.SenderConfig)
+		if !ok {
+			continue
+		}
+		if sender.StreamSettings == nil {
+			sender.StreamSettings = &internet.StreamConfig{}
+		}
+		if sender.StreamSettings.SocketSettings == nil {
+			sender.StreamSettings.SocketSettings = &internet.SocketConfig{}
+		}
+		sockopt := sender.StreamSettings.SocketSettings
+		if sockopt.DomainStrategy.HasStrategy() || sockopt.DialerProxy != "" {
+			continue
+		}
+		sockopt.DomainStrategy = internet.DomainStrategy_USE_IP46
+		handler.SenderSettings = serial.ToTypedMessage(sender)
+	}
 }
 
 // InstanceDelay measures network latency for an instance to a given target URL with 2 attempts and jitter reduction.

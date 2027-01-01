@@ -20,6 +20,7 @@ import (
 	skipicore "github.com/ZloyRadetski/skipi-core"
 	"github.com/ZloyRadetski/skipi-core/desktop/egress"
 	"github.com/ZloyRadetski/skipi-core/desktop/sysproxy"
+	"github.com/ZloyRadetski/skipi-core/internal/sysdialer"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/transport/internet"
 )
@@ -447,7 +448,8 @@ func (r *Runtime) MeasureOutboundDelay(configJSON string, targetURL string) (int
 
 // MeasureTcpDelay measures one TCP connect to host:port, in milliseconds. It dials the way Core's
 // own outbound sockets do, so while a tunnel is up the registered dialer controllers pin it to the
-// physical interface: the number is the path to the server, not the tunnel's own answer.
+// physical interface: the number is the path to the server, not the tunnel's own answer. A running session's
+// DNS looks the name up, because the system resolver's queries go into the tunnel; the lookup is not measured.
 func (r *Runtime) MeasureTcpDelay(host string, port int, timeoutMillis int) (int64, error) {
 	host = strings.TrimSpace(host)
 	if host == "" {
@@ -463,8 +465,16 @@ func (r *Runtime) MeasureTcpDelay(host string, port int, timeoutMillis int) (int
 	ctx, cancel := context.WithTimeout(egress.WithoutMerging(context.Background()), time.Duration(timeoutMillis)*time.Millisecond)
 	defer cancel()
 
+	address := xnet.ParseAddress(host)
+	if address.Family().IsDomain() && sysdialer.Running() {
+		ips, err := internet.LookupForIP(ctx, host, internet.DomainStrategy_USE_IP46, nil)
+		if err == nil {
+			address = xnet.IPAddress(ips[0])
+		}
+	}
+
 	started := time.Now()
-	conn, err := internet.DialSystem(ctx, xnet.TCPDestination(xnet.ParseAddress(host), xnet.Port(port)), nil)
+	conn, err := internet.DialSystem(ctx, xnet.TCPDestination(address, xnet.Port(port)), nil)
 	if err != nil {
 		return -1, fmt.Errorf("connect to %s:%d: %w", host, port, err)
 	}

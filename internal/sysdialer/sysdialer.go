@@ -45,3 +45,9 @@ func Clear(server *core.Instance) {
 		active.CompareAndSwap(s, nil)
 	}
 }
+
+// Running reports whether a session's DNS is behind the system dialer.
+func Running() bool {
+	s := active.Load()
+	return s != nil && s.dns != nil
+}

@@ -419,6 +419,29 @@ func TestMeasureTcpDelayDialsThroughTheControllersThatKeepSocketsOffTheTunnel(t 
 	t.Fatalf("the probe never reached the dialer controllers (the physical-interface binding); saw %v", dialed())
 }
 
+// While a TUN is up the system resolver's own queries go into the tunnel: FakeDNS answers them with made-up
+// addresses, and a real answer is the one for the tunnel's exit. The session's DNS knows the server's address.
+func TestMeasureTcpDelayAsksTheRunningSessionForAServersAddress(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer listener.Close()
+	port := listener.Addr().(*net.TCPAddr).Port
+
+	runtime := initializedRuntime(t)
+	handle := runtime.CreateController()
+	t.Cleanup(func() { _ = runtime.DestroyController(handle) })
+	config := `{"log":{"loglevel":"none"},"dns":{"hosts":{"server.test":"127.0.0.1"}},"outbounds":[{"protocol":"freedom"}]}`
+	if err := runtime.Start(handle, config, 0); err != nil {
+		t.Fatalf("start core: %v", err)
+	}
+
+	if _, err := runtime.MeasureTcpDelay("server.test", port, 2000); err != nil {
+		t.Fatalf("the probe did not use the session's DNS: %v", err)
+	}
+}
+
 func TestMeasureTcpDelayReportsAnUnreachablePortAsAnError(t *testing.T) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
